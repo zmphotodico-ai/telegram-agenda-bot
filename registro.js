@@ -10,7 +10,8 @@ import cron from "node-cron";
 const TZ = "America/Sao_Paulo";
 const SHEET_ID = process.env.REGISTRO_SHEET_ID || "1Kq6KSbsVDlBOVBM7C7YROo9zHb-tXQfD5vytzVOqO_k";
 const LINK_PLANILHA = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/edit`;
-const ABA_REG = "Alterações", ABA_RES = "Reservas e pagamentos", ABA_MES = "Resumo por mês";
+const ABA_REG = "Alterações", ABA_RES = "Reservas e pagamentos", ABA_MES = "Resumo por mês", ABA_FEL = "Felipe por semana";
+const FELIPE_RE = /felipe|(^|[^a-zà-ú])f[eé](?![a-zà-ú])|bolpato/i; // anotação de pagamento que foi para o Felipe
 const CABECALHO = ["Data", "Hora", "Quem", "Ação", "Agenda", "Cliente / título", "Antes", "Depois", "O que mudou", "ID do evento"];
 const VIGIA_MIN = 2;          // de quanto em quanto tempo olha as agendas
 const JANELA_BOT_MS = 5 * 60 * 1000; // mudança feita pelo robô: o vigia ignora o mesmo evento por 5 min
@@ -81,7 +82,7 @@ async function prepararAbas() {
   const abas = meta.data.sheets.map((s) => s.properties);
   const reqs = [];
   if (!abas.some((a) => a.title === ABA_REG)) reqs.push({ updateSheetProperties: { properties: { sheetId: abas[0].sheetId, title: ABA_REG }, fields: "title" } });
-  for (const nome of [ABA_RES, ABA_MES]) if (!abas.some((a) => a.title === nome)) reqs.push({ addSheet: { properties: { title: nome } } });
+  for (const nome of [ABA_RES, ABA_MES, ABA_FEL]) if (!abas.some((a) => a.title === nome)) reqs.push({ addSheet: { properties: { title: nome } } });
   if (reqs.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SHEET_ID, requestBody: { requests: reqs } });
 }
 
@@ -312,14 +313,47 @@ export async function listaProximosDias(destino) {
   await enviar(destino, msg, true);
 }
 
+// semana de segunda a domingo (horário de SP)
+function semanaDe(d) {
+  const iso = d.toLocaleDateString("en-CA", { timeZone: TZ });
+  const base = new Date(`${iso}T12:00:00-03:00`);
+  const dow = (base.getUTCDay() + 6) % 7; // 0 = segunda
+  const seg = new Date(base.getTime() - dow * 86400000), dom = new Date(seg.getTime() + 6 * 86400000);
+  const f = (x) => x.toLocaleDateString("pt-BR", { timeZone: TZ, day: "2-digit", month: "2-digit" });
+  return { chave: seg.toLocaleDateString("en-CA", { timeZone: TZ }), rotulo: `${f(seg)} a ${f(dom)}`, seg, dom };
+}
+
+// resumo do que o Felipe recebeu na semana (domingo 21h e comando !felipe)
+export async function felipeDaSemana(destino, semanasAtras = 0) {
+  if (!orig) return;
+  const s = semanaDe(new Date(Date.now() - semanasAtras * 7 * 86400000));
+  const ini = new Date(`${s.chave}T00:00:00-03:00`), fim = new Date(ini.getTime() + 7 * 86400000);
+  const itens = [];
+  let total = 0;
+  for (const [idx, calId] of calIds.entries()) {
+    const evs = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
+    for (const ev of evs) {
+      const p = lerPagamentos(ev.description || "");
+      if (!p.felipe || !ev.start?.dateTime) continue;
+      const d = new Date(ev.start.dateTime);
+      total += p.felipe;
+      itens.push({ t: d.getTime(), l: `• ${d.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "short", day: "2-digit", month: "2-digit" })} · Estúdio ${estudio(ev.summary)} · ${nomeCliente(ev.description)} · ${brl(p.felipe)}${p.formas ? ` (${p.formas})` : ""}${idx === 2 ? " · cancelada" : ""}` });
+    }
+  }
+  itens.sort((a, b) => a.t - b.t);
+  await enviar(destino, `💸 Felipe recebeu na semana ${s.rotulo}: ${brl(total)} em ${itens.length} reserva(s)\n\n${itens.map((x) => x.l).join("\n") || "nenhum pagamento anotado para o Felipe"}\n\n(conta o que está anotado como recebido pelo Felipe: no fechamento ou com "Felipe" na anotação do pagamento)`, true);
+}
+
 // ---------- 5. reservas e pagamentos (aba refeita a cada hora) ----------
 // lê o que a equipe anota na descrição: "R$50 pago", "50,00 pago", "R$70 pix", "50 crédito mais 50 pix",
 // "[pago R$50 - 24/11/2026]", "antecipado 50 pago". Soma os valores e junta as formas de pagamento.
 export function lerPagamentos(desc) {
   const notas = [], formas = new Set();
-  let pago = 0;
-  for (let l of (desc || "").split("\n")) {
+  let pago = 0, felipe = 0;
+  const cliente = nomeCliente(desc);
+  for (let [idx, l] of (desc || "").split("\n").entries()) {
     l = l.trim();
+    const semCliente = idx === 0 ? l.replace(cliente, " ") : l; // cliente chamado Felipe não conta
     if (!l || /^\[cobrado|^\[cancelado/i.test(l)) continue;
     if (!/pago|pix|cr[eé]dito|cart[aã]o|d[eé]bito|dinheiro|esp[eé]cie|antecipado|\blink\b/i.test(l)) continue;
     notas.push(l);
@@ -327,7 +361,7 @@ export function lerPagamentos(desc) {
                    .replace(/\d{1,2}\/\d{1,2}(\/\d{2,4})?/g, " ");    // datas
     for (const m of limpa.matchAll(/(?:R\$\s*)?(\d{1,5}(?:[.,]\d{1,2})?)/g)) {
       const n = parseFloat(m[1].replace(",", "."));
-      if (n >= 10 && n < 20000) pago += n;
+      if (n >= 10 && n < 20000) { pago += n; if (FELIPE_RE.test(semCliente)) felipe += n; }
     }
     if (/pix/i.test(l)) formas.add("Pix");
     if (/cr[eé]dito|cart[aã]o|\blink\b/i.test(l)) formas.add("Cartão");
@@ -337,16 +371,18 @@ export function lerPagamentos(desc) {
   }
   const fx = (desc || "").match(/\[fechamento[^\]]*\]/i);
   if (fx) {
-    if (/n[aã]o veio/i.test(fx[0])) return { pago, formas: [...formas].join(" + "), notas: notas.join(" · "), naoVeio: true };
+    if (/n[aã]o veio/i.test(fx[0])) return { pago, felipe, formas: [...formas].join(" + "), notas: notas.join(" · "), naoVeio: true };
+    const fel = fx[0].match(/recebeu:\s*Felipe R\$\s*([\d.]+(?:,\d{1,2})?)/i);
+    const felFx = fel ? parseFloat(fel[1].replace(/\./g, "").replace(",", ".")) : /recebeu:/i.test(fx[0]) ? 0 : felipe;
     const tot = fx[0].match(/total R\$\s*([\d.]+(?:,\d{1,2})?)/i);
     const forma = (fx[0].match(/·\s*(Pix|Cartão|Débito|Dinheiro|Misto)/i) || [])[1] || "";
-    if (tot) return { pago: parseFloat(tot[1].replace(/\./g, "").replace(",", ".")), formas: forma, notas: notas.join(" · "), totalFechado: true };
+    if (tot) return { pago: parseFloat(tot[1].replace(/\./g, "").replace(",", ".")), felipe: felFx, formas: forma, notas: notas.join(" · "), totalFechado: true };
   }
-  return { pago, formas: [...formas].join(" + "), notas: notas.join(" · ") };
+  return { pago, felipe, formas: [...formas].join(" + "), notas: notas.join(" · ") };
 }
 
 const CAB_RES = ["Data", "Dia", "Início", "Fim", "Horas", "Unidade", "Estúdio", "Cliente", "Telefone", "Situação",
-  "Sinal (1/3 da tabela)", "Valor final (tabela)", "Pago (anotado)", "Como pagou", "Falta pagar", "Anotações de pagamento", "Pedido (*)"];
+  "Sinal (1/3 da tabela)", "Valor final (tabela)", "Pago (anotado)", "Como pagou", "Felipe recebeu", "Falta pagar", "Anotações de pagamento", "Pedido (*)"];
 const CAB_MES = ["Mês", "Reservas", "Horas", "Valor final (tabela)", "Pago (anotado)", "Falta pagar", "Pix", "Cartão", "Débito", "Dinheiro", "Não anotado", "Canceladas", "Canceladas que tinham pago", "Valor pago das canceladas"];
 
 export async function atualizarReservas() {
@@ -356,7 +392,7 @@ export async function atualizarReservas() {
   const pm = mes === 1 ? [ano - 1, 12] : [ano, mes - 1];
   const ini = new Date(`${pm[0]}-${String(pm[1]).padStart(2, "0")}-01T00:00:00-03:00`); // 1º dia do mês passado, hora de SP
   const fim = new Date(agora.getTime() + 90 * 86400000);
-  const linhas = [], meses = {};
+  const linhas = [], meses = {}, semanas = {};
   for (const [idx, calId] of calIds.entries()) {
     const itens = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
     for (const ev of itens) {
@@ -380,8 +416,13 @@ export async function atualizarReservas() {
       linhas.push([
         i.toLocaleDateString("pt-BR", { timeZone: TZ }), i.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "short" }),
         hm(i), hm(f), horas, unidade, estudio(titulo), nomeCliente(desc), tel, situacao,
-        v.sinal ?? "", v.total ?? "", p.pago || "", p.formas, falta, p.notas, pedido,
+        v.sinal ?? "", v.total ?? "", p.pago || "", p.formas, p.felipe || "", falta, p.notas, pedido,
       ]);
+      if (p.felipe) {
+        const s = semanaDe(i);
+        const w = (semanas[s.chave] = semanas[s.chave] || { rot: s.rotulo, n: 0, v: 0, itens: [] });
+        w.n++; w.v += p.felipe; w.itens.push(`${i.toLocaleDateString("pt-BR", { timeZone: TZ, day: "2-digit", month: "2-digit" })} ${nomeCliente(desc)} ${brl(p.felipe)}${cancelada ? " (cancelada)" : ""}`);
+      }
       const mes = i.toLocaleDateString("pt-BR", { timeZone: TZ, month: "2-digit", year: "numeric" });
       const m = (meses[mes] = meses[mes] || { r: 0, h: 0, total: 0, pago: 0, falta: 0, Pix: 0, "Cartão": 0, "Débito": 0, Dinheiro: 0, na: 0, canc: 0, cancPago: 0, cancValor: 0, ord: i.getFullYear() * 100 + i.getMonth() });
       if (cancelada) { m.canc++; if (p.pago) { m.cancPago++; m.cancValor += p.pago; } continue; }
@@ -398,6 +439,8 @@ export async function atualizarReservas() {
     await sheets.spreadsheets.values.update({ spreadsheetId: SHEET_ID, range: `'${aba}'!A1`, valueInputOption: "RAW", requestBody: { values: [cab, ...valores] } });
   };
   await escrever(ABA_RES, CAB_RES, linhas);
+  await escrever(ABA_FEL, ["Semana (seg–dom)", "Reservas", "Felipe recebeu", "Detalhe"],
+    Object.keys(semanas).sort().map((k) => [semanas[k].rot, semanas[k].n, semanas[k].v, semanas[k].itens.join(" · ")]));
   await escrever(ABA_MES, CAB_MES, [...resumo, [], [`Atualizado em ${dataHora().data} ${dataHora().hora}. Valor final e sinal pela tabela do robô (não sabe o nº de pessoas). "Pago" = soma do que está anotado na descrição.`]]);
   console.log(`Registro: ${linhas.length} reservas na planilha.`);
 }
@@ -464,6 +507,11 @@ async function perguntar(chatId) {
     return tg("sendMessage", { chat_id: chatId, text: `Qual foi o valor TOTAL pago (sinal + restante)? Digite o valor${v.total ? " ou toque no da tabela" : ""}.`,
       reply_markup: v.total ? { inline_keyboard: [[{ text: `${brl(v.total)} (tabela)`, callback_data: `fx:t:${v.total}` }]] } : undefined });
   }
+  if (d.receb == null) {
+    return tg("sendMessage", { chat_id: chatId, text: `Quem recebeu os ${brl(d.total)}?`, reply_markup: { inline_keyboard: [[
+      { text: "Empresa", callback_data: "fx:r:empresa" }, { text: "Felipe", callback_data: "fx:r:felipe" }, { text: "Parte com o Felipe", callback_data: "fx:r:parte" }]] } });
+  }
+  if (d.receb === "parte" && d.felipe == null) { d.esperando = "felipe"; return enviar(chatId, `Quanto ficou com o Felipe? (do total de ${brl(d.total)})`, true); }
   if (!d.nomeOk && nomeCliente(desc).startsWith("(sem nome")) { d.esperando = "nome"; return enviar(chatId, "Falta o NOME do cliente. Digite o nome (ou mande - para pular).", true); }
   if (!d.telOk && !temTelefone(desc + " " + (ev.summary || ""))) { d.esperando = "tel"; return enviar(chatId, "Falta o TELEFONE do cliente. Digite o número (ou mande - para pular).", true); }
   await gravarFechamento(chatId, f);
@@ -475,7 +523,8 @@ async function gravarFechamento(chatId, f) {
   const hoje = new Date().toLocaleDateString("pt-BR", { timeZone: TZ, day: "2-digit", month: "2-digit" });
   let linhas = (ev.description || "").split("\n");
   if (d.nome || d.tel) linhas[0] = [d.nome || linhas[0], d.tel].filter(Boolean).join(" ").trim();
-  const marca = d.naoVeio ? `[fechamento ${hoje}: não veio · por ${quem}]` : `[fechamento ${hoje}: total ${brl(d.total)} · ${d.forma} · por ${quem}]`;
+  const receb = d.receb === "felipe" ? `Felipe ${brl(d.total)}` : d.receb === "parte" ? `Felipe ${brl(d.felipe)} + empresa ${brl(d.total - d.felipe)}` : "empresa";
+  const marca = d.naoVeio ? `[fechamento ${hoje}: não veio · por ${quem}]` : `[fechamento ${hoje}: total ${brl(d.total)} · ${d.forma} · recebeu: ${receb} · por ${quem}]`;
   linhas.push(marca);
   try {
     await cal.events.patch({ calendarId: calId, eventId: ev.id, requestBody: { description: linhas.join("\n") } });
@@ -497,6 +546,7 @@ export async function botaoFechamento(cq) {
   if (acao === "nv") { f.dados = { naoVeio: true }; return gravarFechamento(chatId, f); }
   if (acao === "f") { f.dados.forma = valor; return perguntar(chatId); }
   if (acao === "t") { f.dados.total = parseFloat(valor); f.dados.esperando = null; return perguntar(chatId); }
+  if (acao === "r") { f.dados.receb = valor; return perguntar(chatId); }
 }
 
 // resposta digitada durante o fechamento; devolve true se a mensagem era para ele
@@ -508,6 +558,10 @@ export async function textoFechamento(chatId, texto) {
     const n = parseFloat(t.replace(/[^\d,.]/g, "").replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
     if (!(n >= 0)) { await enviar(chatId, "Não entendi o valor. Digite só o número, por exemplo 180 ou 180,50.", true); return true; }
     d.total = n;
+  } else if (d.esperando === "felipe") {
+    const n = parseFloat(t.replace(/[^\d,.]/g, "").replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
+    if (!(n >= 0) || n > d.total) { await enviar(chatId, `Digite só o valor que ficou com o Felipe (até ${brl(d.total)}).`, true); return true; }
+    d.felipe = n;
   } else if (d.esperando === "nome") { d.nomeOk = true; if (t !== "-") d.nome = t; }
   else if (d.esperando === "tel") { d.telOk = true; if (t !== "-") d.tel = t.replace(/[^\d+]/g, ""); }
   d.esperando = null;
@@ -542,6 +596,7 @@ export async function iniciarRegistro(opcoes) {
   setTimeout(reservas, 60 * 1000);
   cron.schedule("15 * * * *", reservas, { timezone: TZ }); // a cada hora
   cron.schedule("30 9 * * *", () => iniciarFechamento(adminChat).catch((e) => console.error("Registro (fechamento):", e.message)), { timezone: TZ });
+  cron.schedule("0 21 * * 0", () => felipeDaSemana(adminChat).catch((e) => console.error("Registro (felipe):", e.message)), { timezone: TZ });
   cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
   cron.schedule("0 22 * * *", () => resumoDoDia(adminChat).catch((e) => console.error("Registro (resumo):", e.message)), { timezone: TZ });
   console.log("📒 Registro da agenda ligado.");
