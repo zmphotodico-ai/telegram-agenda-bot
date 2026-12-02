@@ -21,6 +21,8 @@ const quemAgora = () => contexto.getStore()?.quem || "robô (automático)";
 
 let sheets = null;
 let orig = null;               // métodos originais do calendar.events (sem registro)
+let cal = null;                // calendar instrumentado (grava no registro)
+let tg = null;                 // telegram(metodo, corpo) do index.js
 let calIds = [];
 let valorTabela = () => null; // (ev, calId) → { total, sinal } pela tabela do robô
 let nomes = {};
@@ -119,6 +121,7 @@ async function esvaziarFila() {
 
 // ---------- 1. o que o robô faz ----------
 export function instrumentar(calendar) {
+  cal = calendar;
   const ev = calendar.events;
   orig = {
     insert: ev.insert.bind(ev), patch: ev.patch.bind(ev), update: ev.update.bind(ev),
@@ -332,6 +335,13 @@ export function lerPagamentos(desc) {
     if (/dinheiro|esp[eé]cie/i.test(l)) formas.add("Dinheiro");
     if (!/pix|cr[eé]dito|cart[aã]o|\blink\b|d[eé]bito|dinheiro|esp[eé]cie/i.test(l)) formas.add("não anotado");
   }
+  const fx = (desc || "").match(/\[fechamento[^\]]*\]/i);
+  if (fx) {
+    if (/n[aã]o veio/i.test(fx[0])) return { pago, formas: [...formas].join(" + "), notas: notas.join(" · "), naoVeio: true };
+    const tot = fx[0].match(/total R\$\s*([\d.]+(?:,\d{1,2})?)/i);
+    const forma = (fx[0].match(/·\s*(Pix|Cartão|Débito|Dinheiro|Misto)/i) || [])[1] || "";
+    if (tot) return { pago: parseFloat(tot[1].replace(/\./g, "").replace(",", ".")), formas: forma, notas: notas.join(" · "), totalFechado: true };
+  }
   return { pago, formas: [...formas].join(" + "), notas: notas.join(" · ") };
 }
 
@@ -353,11 +363,13 @@ export async function atualizarReservas() {
       const horas = Math.round(((f - i) / 3600000) * 100) / 100;
       const titulo = ev.summary || "", desc = ev.description || "";
       const cancelada = idx === 2;
-      const situacao = cancelada ? "cancelada" : /pr[eé](\W|$)/i.test(titulo) ? "pré (sem sinal)" : "confirmada";
+      const pp = lerPagamentos(desc);
+      const situacao = cancelada ? "cancelada" : pp.naoVeio ? "não veio" : /pr[eé](\W|$)/i.test(titulo) ? "pré (sem sinal)" : pp.totalFechado ? "fechada" : "confirmada";
       const unidade = cancelada ? (/^[123]$/.test(estudio(titulo)) ? "Bela Vista" : "Aclimação") : nomes[calId];
       const calTabela = cancelada ? calIds[unidade === "Aclimação" ? 0 : 1] : calId;
-      const v = valorTabela(ev, calTabela) || {};
-      const p = lerPagamentos(desc);
+      const v = { ...(valorTabela(ev, calTabela) || {}) };
+      const p = pp;
+      if (p.totalFechado) v.total = p.pago; // valor real informado no fechamento
       const falta = v.total != null && !cancelada ? Math.max(0, v.total - p.pago) : "";
       const pedido = (titulo + desc).includes("*")
         ? desc.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l)).join(" · ") || "(ver WhatsApp)" : "";
@@ -388,10 +400,124 @@ export async function atualizarReservas() {
   console.log(`Registro: ${linhas.length} reservas na planilha.`);
 }
 
+// ---------- 6. fechamento do dia: o robô pergunta como cada reserva de ontem foi paga ----------
+// Para cada reserva: forma de pagamento (botões) → valor total pago (botão com o valor da tabela ou digitado)
+// → nome e telefone, se faltarem. Grava na descrição: "[fechamento 02/12: total R$180 · Pix · por Fulano]".
+const FORMAS = ["Pix", "Cartão", "Débito", "Dinheiro", "Misto"];
+const fech = new Map(); // chatId → { fila, i, dados, msgId, dia, total }
+
+function brl(n) { return "R$ " + Number(n).toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 }); }
+function temTelefone(txt) { return /(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/.test(txt || ""); }
+
+export async function iniciarFechamento(chatId, diasAtras = 1) {
+  if (!orig || !tg) return;
+  const hojeSP = new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+  const ini = new Date(`${hojeSP}T00:00:00-03:00`); ini.setDate(ini.getDate() - diasAtras);
+  const fim = new Date(ini); fim.setDate(fim.getDate() + 1);
+  const fila = [];
+  for (const calId of calIds.slice(0, 2)) {
+    const itens = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
+    for (const ev of itens) if (ev.start?.dateTime && !/\[fechamento/i.test(ev.description || "")) fila.push({ calId, ev });
+  }
+  fila.sort((a, b) => new Date(a.ev.start.dateTime) - new Date(b.ev.start.dateTime));
+  const dia = ini.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "long", day: "2-digit", month: "2-digit" });
+  if (!fila.length) return enviar(chatId, `🧾 Fechamento de ${dia}: nenhuma reserva para conferir.`, true);
+  fech.set(String(chatId), { fila, i: 0, dados: {}, dia, total: 0, feitos: 0 });
+  await enviar(chatId, `🧾 Fechamento de ${dia}: ${fila.length} reserva(s). Vou perguntar uma por uma.`, true);
+  await perguntar(chatId);
+}
+
+function cartao(f) {
+  const { calId, ev } = f.fila[f.i];
+  const i = new Date(ev.start.dateTime), e = new Date(ev.end.dateTime);
+  const h = (d) => d.toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
+  const p = lerPagamentos(ev.description || "");
+  const v = valorTabela(ev, calId) || {};
+  return `📋 ${f.i + 1}/${f.fila.length} · ${h(i)}–${h(e)} · Estúdio ${estudio(ev.summary)} (${nomes[calId]})\n` +
+    `👤 ${nomeCliente(ev.description)}\n` +
+    `💰 anotado: ${p.notas || "nada"}${v.total ? ` · tabela: ${brl(v.total)}` : ""}`;
+}
+
+async function perguntar(chatId) {
+  const f = fech.get(String(chatId));
+  if (!f) return;
+  if (f.i >= f.fila.length) {
+    fech.delete(String(chatId));
+    await enviar(chatId, `✅ Fechamento de ${f.dia} concluído: ${f.feitos} reserva(s) fechada(s), total ${brl(f.total)}.`, true);
+    atualizarReservas().catch(() => {});
+    return;
+  }
+  const { calId, ev } = f.fila[f.i];
+  const d = f.dados, desc = ev.description || "";
+  if (!d.forma) {
+    return tg("sendMessage", { chat_id: chatId, text: cartao(f) + "\n\nComo foi pago?", reply_markup: { inline_keyboard: [
+      FORMAS.slice(0, 3).map((x) => ({ text: x, callback_data: `fx:f:${x}` })),
+      [...FORMAS.slice(3).map((x) => ({ text: x, callback_data: `fx:f:${x}` })), { text: "Não veio", callback_data: "fx:nv" }],
+      [{ text: "Pular", callback_data: "fx:pular" }, { text: "Parar", callback_data: "fx:parar" }],
+    ] } });
+  }
+  if (d.total == null) {
+    const v = valorTabela(ev, calId) || {};
+    d.esperando = "total";
+    return tg("sendMessage", { chat_id: chatId, text: `Qual foi o valor TOTAL pago (sinal + restante)? Digite o valor${v.total ? " ou toque no da tabela" : ""}.`,
+      reply_markup: v.total ? { inline_keyboard: [[{ text: `${brl(v.total)} (tabela)`, callback_data: `fx:t:${v.total}` }]] } : undefined });
+  }
+  if (!d.nomeOk && nomeCliente(desc).startsWith("(sem nome")) { d.esperando = "nome"; return enviar(chatId, "Falta o NOME do cliente. Digite o nome (ou mande - para pular).", true); }
+  if (!d.telOk && !temTelefone(desc + " " + (ev.summary || ""))) { d.esperando = "tel"; return enviar(chatId, "Falta o TELEFONE do cliente. Digite o número (ou mande - para pular).", true); }
+  await gravarFechamento(chatId, f);
+}
+
+async function gravarFechamento(chatId, f) {
+  const { calId, ev } = f.fila[f.i];
+  const d = f.dados, quem = quemAgora().replace(/ \(Telegram\)$/, "");
+  const hoje = new Date().toLocaleDateString("pt-BR", { timeZone: TZ, day: "2-digit", month: "2-digit" });
+  let linhas = (ev.description || "").split("\n");
+  if (d.nome || d.tel) linhas[0] = [d.nome || linhas[0], d.tel].filter(Boolean).join(" ").trim();
+  const marca = d.naoVeio ? `[fechamento ${hoje}: não veio · por ${quem}]` : `[fechamento ${hoje}: total ${brl(d.total)} · ${d.forma} · por ${quem}]`;
+  linhas.push(marca);
+  try {
+    await cal.events.patch({ calendarId: calId, eventId: ev.id, requestBody: { description: linhas.join("\n") } });
+    if (!d.naoVeio) { f.total += d.total; f.feitos++; }
+    await enviar(chatId, `💾 Gravado: ${marca}`, true);
+  } catch (e) { await enviar(chatId, `⚠️ Não consegui gravar na agenda: ${e.message}`, true); }
+  f.i++; f.dados = {};
+  await perguntar(chatId);
+}
+
+export async function botaoFechamento(cq) {
+  const chatId = String(cq.message?.chat?.id || "");
+  const f = fech.get(chatId);
+  await tg("answerCallbackQuery", { callback_query_id: cq.id });
+  if (!f) return enviar(chatId, "Esse fechamento já terminou. Mande !fechamento para começar de novo.", true);
+  const [, acao, valor] = String(cq.data).split(":");
+  if (acao === "parar") { fech.delete(chatId); return enviar(chatId, `⏹️ Fechamento parado. Faltaram ${f.fila.length - f.i} reserva(s). Mande !fechamento para retomar.`, true); }
+  if (acao === "pular") { f.i++; f.dados = {}; return perguntar(chatId); }
+  if (acao === "nv") { f.dados = { naoVeio: true }; return gravarFechamento(chatId, f); }
+  if (acao === "f") { f.dados.forma = valor; return perguntar(chatId); }
+  if (acao === "t") { f.dados.total = parseFloat(valor); f.dados.esperando = null; return perguntar(chatId); }
+}
+
+// resposta digitada durante o fechamento; devolve true se a mensagem era para ele
+export async function textoFechamento(chatId, texto) {
+  const f = fech.get(String(chatId));
+  if (!f || !f.dados.esperando) return false;
+  const d = f.dados, t = texto.trim();
+  if (d.esperando === "total") {
+    const n = parseFloat(t.replace(/[^\d,.]/g, "").replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
+    if (!(n >= 0)) { await enviar(chatId, "Não entendi o valor. Digite só o número, por exemplo 180 ou 180,50.", true); return true; }
+    d.total = n;
+  } else if (d.esperando === "nome") { d.nomeOk = true; if (t !== "-") d.nome = t; }
+  else if (d.esperando === "tel") { d.telOk = true; if (t !== "-") d.tel = t.replace(/[^\d+]/g, ""); }
+  d.esperando = null;
+  await perguntar(chatId);
+  return true;
+}
+
 // ---------- ligar ----------
 export async function iniciarRegistro(opcoes) {
   ({ calIds, nomes, enviar, adminChat } = opcoes);
   if (opcoes.valorTabela) valorTabela = opcoes.valorTabela;
+  if (opcoes.telegram) tg = opcoes.telegram;
   if (!orig) { console.error("Registro: calendar não instrumentado; registro desligado."); return; }
   try {
     // a planilha usa a conta de serviço do projeto zmphoto-contatos (organização zmphoto.com.br),
@@ -413,6 +539,7 @@ export async function iniciarRegistro(opcoes) {
   const reservas = () => atualizarReservas().catch((e) => console.error("Registro (reservas):", e.message));
   setTimeout(reservas, 60 * 1000);
   cron.schedule("15 * * * *", reservas, { timezone: TZ }); // a cada hora
+  cron.schedule("30 9 * * *", () => iniciarFechamento(adminChat).catch((e) => console.error("Registro (fechamento):", e.message)), { timezone: TZ });
   cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
   cron.schedule("0 22 * * *", () => resumoDoDia(adminChat).catch((e) => console.error("Registro (resumo):", e.message)), { timezone: TZ });
   console.log("📒 Registro da agenda ligado.");
