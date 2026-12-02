@@ -10,6 +10,7 @@ import cron from "node-cron";
 const TZ = "America/Sao_Paulo";
 const SHEET_ID = process.env.REGISTRO_SHEET_ID || "1Kq6KSbsVDlBOVBM7C7YROo9zHb-tXQfD5vytzVOqO_k";
 const LINK_PLANILHA = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/edit`;
+const ABA_REG = "Alterações", ABA_RES = "Reservas e pagamentos", ABA_MES = "Resumo por mês";
 const CABECALHO = ["Data", "Hora", "Quem", "Ação", "Agenda", "Cliente / título", "Antes", "Depois", "O que mudou", "ID do evento"];
 const VIGIA_MIN = 2;          // de quanto em quanto tempo olha as agendas
 const JANELA_BOT_MS = 5 * 60 * 1000; // mudança feita pelo robô: o vigia ignora o mesmo evento por 5 min
@@ -21,6 +22,7 @@ const quemAgora = () => contexto.getStore()?.quem || "robô (automático)";
 let sheets = null;
 let orig = null;               // métodos originais do calendar.events (sem registro)
 let calIds = [];
+let valorTabela = () => null; // (ev, calId) → { total, sinal } pela tabela do robô
 let nomes = {};
 let enviar = null;
 let adminChat = "";
@@ -72,11 +74,21 @@ function registrar({ quem, acao, calId, antes, depois, mudou = "" }) {
   fila.push([data, hora, quem, acao, nomeAgenda(calId), r.summary || "", quando(antes), quando(depois), mudou, r.id || ""]);
 }
 
+async function prepararAbas() {
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID, fields: "sheets.properties" });
+  const abas = meta.data.sheets.map((s) => s.properties);
+  const reqs = [];
+  if (!abas.some((a) => a.title === ABA_REG)) reqs.push({ updateSheetProperties: { properties: { sheetId: abas[0].sheetId, title: ABA_REG }, fields: "title" } });
+  for (const nome of [ABA_RES, ABA_MES]) if (!abas.some((a) => a.title === nome)) reqs.push({ addSheet: { properties: { title: nome } } });
+  if (reqs.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SHEET_ID, requestBody: { requests: reqs } });
+}
+
 async function garantirCabecalho() {
-  const r = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: "A1:J1" });
+  await prepararAbas();
+  const r = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: `'${ABA_REG}'!A1:J1` });
   if (!r.data.values || !r.data.values.length) {
     await sheets.spreadsheets.values.update({
-      spreadsheetId: SHEET_ID, range: "A1:J1", valueInputOption: "RAW",
+      spreadsheetId: SHEET_ID, range: `'${ABA_REG}'!A1:J1`, valueInputOption: "RAW",
       requestBody: { values: [CABECALHO] },
     });
   }
@@ -90,7 +102,7 @@ async function esvaziarFila() {
   const linhas = fila.splice(0, fila.length);
   try {
     await sheets.spreadsheets.values.append({
-      spreadsheetId: SHEET_ID, range: "A:J", valueInputOption: "RAW", insertDataOption: "INSERT_ROWS",
+      spreadsheetId: SHEET_ID, range: `'${ABA_REG}'!A:J`, valueInputOption: "RAW", insertDataOption: "INSERT_ROWS",
       requestBody: { values: linhas },
     });
     avisouErro = false;
@@ -230,7 +242,7 @@ export async function resumoDoDia(destino) {
   if (!sheets) return enviar(destino, "Registro da agenda ainda não está ligado.", true);
   await esvaziarFila();
   const hoje = dataHora().data;
-  const r = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: "A2:J" });
+  const r = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: `'${ABA_REG}'!A2:J` });
   const linhas = (r.data.values || []).filter((l) => l[0] === hoje);
   const conta = {};
   for (const l of linhas) conta[l[3]] = (conta[l[3]] || 0) + 1;
@@ -297,9 +309,89 @@ export async function listaProximosDias(destino) {
   await enviar(destino, msg, true);
 }
 
+// ---------- 5. reservas e pagamentos (aba refeita a cada hora) ----------
+// lê o que a equipe anota na descrição: "R$50 pago", "50,00 pago", "R$70 pix", "50 crédito mais 50 pix",
+// "[pago R$50 - 24/11/2026]", "antecipado 50 pago". Soma os valores e junta as formas de pagamento.
+export function lerPagamentos(desc) {
+  const notas = [], formas = new Set();
+  let pago = 0;
+  for (let l of (desc || "").split("\n")) {
+    l = l.trim();
+    if (!l || /^\[cobrado|^\[cancelado/i.test(l)) continue;
+    if (!/pago|pix|cr[eé]dito|cart[aã]o|d[eé]bito|dinheiro|esp[eé]cie|antecipado|\blink\b/i.test(l)) continue;
+    notas.push(l);
+    const limpa = l.replace(/\+?\d[\d\s().-]{7,}\d/g, " ")            // telefones
+                   .replace(/\d{1,2}\/\d{1,2}(\/\d{2,4})?/g, " ");    // datas
+    for (const m of limpa.matchAll(/(?:R\$\s*)?(\d{1,5}(?:[.,]\d{1,2})?)/g)) {
+      const n = parseFloat(m[1].replace(",", "."));
+      if (n >= 10 && n < 20000) pago += n;
+    }
+    if (/pix/i.test(l)) formas.add("Pix");
+    if (/cr[eé]dito|cart[aã]o|\blink\b/i.test(l)) formas.add("Cartão");
+    if (/d[eé]bito/i.test(l)) formas.add("Débito");
+    if (/dinheiro|esp[eé]cie/i.test(l)) formas.add("Dinheiro");
+    if (!/pix|cr[eé]dito|cart[aã]o|\blink\b|d[eé]bito|dinheiro|esp[eé]cie/i.test(l)) formas.add("não anotado");
+  }
+  return { pago, formas: [...formas].join(" + "), notas: notas.join(" · ") };
+}
+
+const CAB_RES = ["Data", "Dia", "Início", "Fim", "Horas", "Unidade", "Estúdio", "Cliente", "Telefone", "Situação",
+  "Sinal (1/3 da tabela)", "Valor final (tabela)", "Pago (anotado)", "Como pagou", "Falta pagar", "Anotações de pagamento", "Pedido (*)"];
+const CAB_MES = ["Mês", "Reservas", "Horas", "Valor final (tabela)", "Pago (anotado)", "Falta pagar", "Pix", "Cartão", "Débito", "Dinheiro", "Não anotado", "Canceladas", "Canceladas que tinham pago", "Valor pago das canceladas"];
+
+export async function atualizarReservas() {
+  if (!sheets || !orig) return;
+  const agora = new Date();
+  const ini = new Date(agora.getFullYear(), agora.getMonth() - 1, 1); // desde o 1º dia do mês passado
+  const fim = new Date(agora.getTime() + 90 * 86400000);
+  const linhas = [], meses = {};
+  for (const [idx, calId] of calIds.entries()) {
+    const itens = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
+    for (const ev of itens) {
+      if (!ev.start?.dateTime) continue;
+      const i = new Date(ev.start.dateTime), f = new Date(ev.end.dateTime);
+      const horas = Math.round(((f - i) / 3600000) * 100) / 100;
+      const titulo = ev.summary || "", desc = ev.description || "";
+      const cancelada = idx === 2;
+      const situacao = cancelada ? "cancelada" : /pr[eé](\W|$)/i.test(titulo) ? "pré (sem sinal)" : "confirmada";
+      const unidade = cancelada ? (/^[123]$/.test(estudio(titulo)) ? "Bela Vista" : "Aclimação") : nomes[calId];
+      const calTabela = cancelada ? calIds[unidade === "Aclimação" ? 0 : 1] : calId;
+      const v = valorTabela(ev, calTabela) || {};
+      const p = lerPagamentos(desc);
+      const falta = v.total != null && !cancelada ? Math.max(0, v.total - p.pago) : "";
+      const pedido = (titulo + desc).includes("*")
+        ? desc.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l)).join(" · ") || "(ver WhatsApp)" : "";
+      const tel = ((desc + " " + titulo).match(/(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/) || [""])[0].replace(/\D/g, "");
+      const hm = (d) => d.toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
+      linhas.push([
+        i.toLocaleDateString("pt-BR", { timeZone: TZ }), i.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "short" }),
+        hm(i), hm(f), horas, unidade, estudio(titulo), nomeCliente(desc), tel, situacao,
+        v.sinal ?? "", v.total ?? "", p.pago || "", p.formas, falta, p.notas, pedido,
+      ]);
+      const mes = i.toLocaleDateString("pt-BR", { timeZone: TZ, month: "2-digit", year: "numeric" });
+      const m = (meses[mes] = meses[mes] || { r: 0, h: 0, total: 0, pago: 0, falta: 0, Pix: 0, "Cartão": 0, "Débito": 0, Dinheiro: 0, na: 0, canc: 0, cancPago: 0, cancValor: 0, ord: i.getFullYear() * 100 + i.getMonth() });
+      if (cancelada) { m.canc++; if (p.pago) { m.cancPago++; m.cancValor += p.pago; } continue; }
+      m.r++; m.h += horas; m.total += v.total || 0; m.pago += p.pago; m.falta += falta || 0;
+      const fs = p.formas.split(" + ");
+      if (p.pago && fs.length === 1 && fs[0] in m) m[fs[0]] += p.pago; else if (p.pago) m.na += p.pago; // misturado conta como "não anotado"
+    }
+  }
+  linhas.sort((a, b) => { const k = (r) => r[0].split("/").reverse().join("") + r[2]; return k(a) < k(b) ? -1 : 1; });
+  const resumo = Object.entries(meses).sort((a, b) => a[1].ord - b[1].ord).map(([mes, m]) =>
+    [mes, m.r, Math.round(m.h * 10) / 10, m.total, m.pago, m.falta, m.Pix, m["Cartão"], m["Débito"], m.Dinheiro, m.na, m.canc, m.cancPago, m.cancValor]);
+  const escrever = async (aba, cab, valores) => {
+    await sheets.spreadsheets.values.clear({ spreadsheetId: SHEET_ID, range: `'${aba}'!A:Z` });
+    await sheets.spreadsheets.values.update({ spreadsheetId: SHEET_ID, range: `'${aba}'!A1`, valueInputOption: "RAW", requestBody: { values: [cab, ...valores] } });
+  };
+  await escrever(ABA_RES, CAB_RES, linhas);
+  await escrever(ABA_MES, CAB_MES, [...resumo, [], [`Atualizado em ${dataHora().data} ${dataHora().hora}. Valor final e sinal pela tabela do robô (não sabe o nº de pessoas). "Pago" = soma do que está anotado na descrição.`]]);
+  console.log(`Registro: ${linhas.length} reservas na planilha.`);
+}
+
 // ---------- ligar ----------
 export async function iniciarRegistro(opcoes) {
   ({ calIds, nomes, enviar, adminChat } = opcoes);
+  if (opcoes.valorTabela) valorTabela = opcoes.valorTabela;
   if (!orig) { console.error("Registro: calendar não instrumentado; registro desligado."); return; }
   try {
     // a planilha usa a conta de serviço do projeto zmphoto-contatos (organização zmphoto.com.br),
@@ -318,6 +410,9 @@ export async function iniciarRegistro(opcoes) {
   try { await carregarSnapshot(); } catch (e) { console.error("Registro: erro ao carregar agendas:", e.message); }
   ultimaVolta = new Date();
   setInterval(() => vigiar().catch((e) => console.error("Registro (vigia):", e.message)), VIGIA_MIN * 60 * 1000);
+  const reservas = () => atualizarReservas().catch((e) => console.error("Registro (reservas):", e.message));
+  setTimeout(reservas, 60 * 1000);
+  cron.schedule("15 * * * *", reservas, { timezone: TZ }); // a cada hora
   cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
   cron.schedule("0 22 * * *", () => resumoDoDia(adminChat).catch((e) => console.error("Registro (resumo):", e.message)), { timezone: TZ });
   console.log("📒 Registro da agenda ligado.");

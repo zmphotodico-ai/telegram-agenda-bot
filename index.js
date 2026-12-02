@@ -2,7 +2,7 @@ import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
 import cron from "node-cron";
-import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias } from "./registro.js";
+import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias, atualizarReservas } from "./registro.js";
 
 const app = express();
 app.use("/pedido", express.json({ limit: "2kb" })); // pedido do site: corpo pequeno
@@ -1997,6 +1997,12 @@ app.post("/webhook", async (req, res) => {
     const nomeUsuario = message.from?.first_name || "Equipe";
     const textoMensagem = message.text.trim().toLowerCase();
 
+    if (textoMensagem === '!planilha' && String(chatId) === String(ADMIN_CHAT_ID)) {
+      try { await atualizarReservas(); await sendMessage(chatId, "✅ Planilha atualizada: https://docs.google.com/spreadsheets/d/1Kq6KSbsVDlBOVBM7C7YROo9zHb-tXQfD5vytzVOqO_k/edit", true); }
+      catch (e) { await sendMessage(chatId, `⚠️ Não consegui atualizar a planilha: ${e.message}`, true); }
+      return;
+    }
+
     if (textoMensagem === '!proximos' && String(chatId) === String(ADMIN_CHAT_ID)) {
       await listaProximosDias(chatId);
       return;
@@ -3373,6 +3379,7 @@ app.listen(PORT, async () => {
     nomes: { [CALENDAR_IDS[0]]: "Aclimação", [CALENDAR_IDS[1]]: "Bela Vista", [CALENDAR_IDS[2]]: "Cancelados" },
     enviar: sendMessage,
     adminChat: ADMIN_CHAT_ID,
+    valorTabela: (ev, calId) => { try { return calcularValores(ev, calId === CALENDAR_IDS[0]); } catch { return null; } },
   }).catch((e) => console.error("Erro ao ligar o registro:", e.message));
   try {
     const url = `${process.env.RAILWAY_PUBLIC_DOMAIN ? "https://" + process.env.RAILWAY_PUBLIC_DOMAIN : ""}/webhook`;
