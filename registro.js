@@ -274,31 +274,25 @@ export async function listaProximosDias(destino) {
     const itens = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
     for (const ev of itens) {
       if (!ev.start?.dateTime) continue;
+      const titulo = ev.summary || "", desc = ev.description || "";
+      if (!titulo.includes("*") && !desc.includes("*")) continue; // só reservas com asterisco
       const i = new Date(ev.start.dateTime), f = new Date(ev.end.dateTime);
       const dia = i.toLocaleDateString("en-CA", { timeZone: TZ });
       const h = (d) => d.toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
-      const desc = ev.description || "";
-      const titulo = ev.summary || "";
-      const asterisco = titulo.includes("*") || desc.includes("*");
-      const pre = /pr[eé](\W|$)/i.test(titulo);
-      const pago = /pago|pix|cr[eé]dito/i.test(desc);
-      let linha = `${asterisco ? "⭐ " : "• "}${h(i)}–${h(f)} · Estúdio ${estudio(titulo)} (${nomes[calId]}) · ${nomeCliente(desc)}`;
-      linha += pre ? " · PRÉ (sem sinal)" : pago ? " · pago" : "";
-      if (asterisco) {
-        const pedidos = desc.split("\n").slice(1).map((l) => l.trim())
-          .filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l));
-        if (pedidos.length) linha += `\n     pedido: ${pedidos.join(" · ").slice(0, 300)}`;
-      }
+      const lembrar = desc.split("\n").slice(1).map((l) => l.trim())
+        .filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l));
+      let linha = `⭐ ${h(i)}–${h(f)} · Estúdio ${estudio(titulo)} (${nomes[calId]}) · ${nomeCliente(desc)}`;
+      linha += `\n     👉 ${lembrar.length ? lembrar.join(" · ").slice(0, 400) : "asterisco sem anotação na agenda (ver no WhatsApp)"}`;
       (dias[dia] = dias[dia] || []).push({ t: i.getTime(), linha });
     }
   }
-  let msg = "🌙 Clientes dos próximos 2 dias (confira com o WhatsApp)\n⭐ = reserva com asterisco (tem pedido)";
+  let msg = "🌙 O que preparar (reservas com asterisco)";
   for (let k = 0; k < 2; k++) {
     const d = new Date(ini); d.setDate(d.getDate() + k);
     const chave = d.toLocaleDateString("en-CA", { timeZone: TZ });
     const cab = d.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "long", day: "2-digit", month: "2-digit" });
     const l = (dias[chave] || []).sort((a, b) => a.t - b.t).map((x) => x.linha);
-    msg += `\n\n📅 ${cab.toUpperCase()}\n${l.length ? l.join("\n") : "nenhuma reserva"}`;
+    msg += `\n\n📅 ${k === 0 ? "AMANHÃ, " : ""}${cab.toUpperCase()}\n${l.length ? l.join("\n") : "nada para preparar"}`;
   }
   await enviar(destino, msg, true);
 }
