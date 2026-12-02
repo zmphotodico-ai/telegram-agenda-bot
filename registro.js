@@ -25,6 +25,7 @@ let nomes = {};
 let enviar = null;
 let adminChat = "";
 let avisouErro = false;
+let cabecalhoOk = false;
 
 const snapshot = new Map();    // "calId|eventId" → resumo do evento
 const tocados = new Map();     // "calId|eventId" → quando o robô mexeu
@@ -79,12 +80,14 @@ async function garantirCabecalho() {
       requestBody: { values: [CABECALHO] },
     });
   }
+  cabecalhoOk = true;
 }
 
 async function esvaziarFila() {
   if (!sheets || !fila.length) return;
   const linhas = fila.splice(0, fila.length);
   try {
+    if (!cabecalhoOk) await garantirCabecalho();
     await sheets.spreadsheets.values.append({
       spreadsheetId: SHEET_ID, range: "A:J", valueInputOption: "RAW", insertDataOption: "INSERT_ROWS",
       requestBody: { values: linhas },
