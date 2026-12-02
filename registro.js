@@ -84,10 +84,11 @@ async function garantirCabecalho() {
 }
 
 async function esvaziarFila() {
-  if (!sheets || !fila.length) return;
+  if (!sheets) return;
+  if (!cabecalhoOk) { try { await garantirCabecalho(); } catch (e) { console.error("Registro: cabeçalho:", e.message); } }
+  if (!fila.length) return;
   const linhas = fila.splice(0, fila.length);
   try {
-    if (!cabecalhoOk) await garantirCabecalho();
     await sheets.spreadsheets.values.append({
       spreadsheetId: SHEET_ID, range: "A:J", valueInputOption: "RAW", insertDataOption: "INSERT_ROWS",
       requestBody: { values: linhas },
@@ -255,7 +256,9 @@ export async function iniciarRegistro(opcoes) {
   ({ calIds, nomes, enviar, adminChat } = opcoes);
   if (!orig) { console.error("Registro: calendar não instrumentado; registro desligado."); return; }
   try {
-    const cfg = JSON.parse(process.env.GOOGLE_CONFIG);
+    // a planilha usa a conta de serviço do projeto zmphoto-contatos (organização zmphoto.com.br),
+    // onde a API do Sheets está ligada; sem ela, cai na conta da agenda
+    const cfg = JSON.parse(process.env.GOOGLE_CONTATOS_CONFIG || process.env.GOOGLE_CONFIG);
     const auth = new google.auth.GoogleAuth({
       credentials: { client_email: cfg.client_email, private_key: cfg.private_key.replace(/\\n/g, "\n") },
       scopes: ["https://www.googleapis.com/auth/spreadsheets"],
