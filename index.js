@@ -2,6 +2,7 @@ import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
 import cron from "node-cron";
+import { contexto, instrumentar, iniciarRegistro, resumoDoDia } from "./registro.js";
 
 const app = express();
 app.use("/pedido", express.json({ limit: "2kb" })); // pedido do site: corpo pequeno
@@ -41,6 +42,7 @@ try {
     scopes: ["https://www.googleapis.com/auth/calendar"],
   });
   calendar = google.calendar({ version: "v3", auth });
+  instrumentar(calendar); // registro: quem marcou, alterou e apagou
 } catch (error) { console.error("Erro Calendar:", error); }
 
 let peopleClient;
@@ -1972,6 +1974,13 @@ async function consultarAgenda(argsTexto, destino) {
   await sendMessage(destino, `📅 AGENDA (${rotulo}):\n\n${formatarAgendaPorDia(eventos)}`);
 }
 
+// registro da agenda: guarda quem mandou o comando/botão no Telegram
+app.use("/webhook", (req, res, next) => {
+  const f = req.body?.message?.from || req.body?.callback_query?.from;
+  const nome = f ? [f.first_name, f.last_name].filter(Boolean).join(" ") + (f.username ? ` @${f.username}` : "") : "?";
+  contexto.run({ quem: `${nome} (Telegram)` }, () => next());
+});
+
 app.post("/webhook", async (req, res) => {
   res.sendStatus(200);
   try {
@@ -1987,6 +1996,11 @@ app.post("/webhook", async (req, res) => {
     const chatId = String(message.chat.id);
     const nomeUsuario = message.from?.first_name || "Equipe";
     const textoMensagem = message.text.trim().toLowerCase();
+
+    if (textoMensagem === '!registro' && String(chatId) === String(ADMIN_CHAT_ID)) {
+      await resumoDoDia(chatId);
+      return;
+    }
 
     if (textoMensagem === '!meuid') {
       await sendMessage(chatId, `Seu ID é:\n${chatId}\n\nÉ esse valor exato que deve ir no ADMIN_CHAT_ID.`);
@@ -3349,6 +3363,12 @@ cron.schedule('0 9 * * *', async () => {
 
 app.listen(PORT, async () => {
   console.log(`🚀 Bot Telegram rodando na porta ${PORT}`);
+  iniciarRegistro({
+    calIds: CALENDAR_IDS,
+    nomes: { [CALENDAR_IDS[0]]: "Aclimação", [CALENDAR_IDS[1]]: "Bela Vista", [CALENDAR_IDS[2]]: "Cancelados" },
+    enviar: sendMessage,
+    adminChat: ADMIN_CHAT_ID,
+  }).catch((e) => console.error("Erro ao ligar o registro:", e.message));
   try {
     const url = `${process.env.RAILWAY_PUBLIC_DOMAIN ? "https://" + process.env.RAILWAY_PUBLIC_DOMAIN : ""}/webhook`;
     if (process.env.RAILWAY_PUBLIC_DOMAIN) {
