@@ -2,7 +2,7 @@ import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
 import cron from "node-cron";
-import { contexto, instrumentar, iniciarRegistro, resumoDoDia } from "./registro.js";
+import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias } from "./registro.js";
 
 const app = express();
 app.use("/pedido", express.json({ limit: "2kb" })); // pedido do site: corpo pequeno
@@ -1996,6 +1996,11 @@ app.post("/webhook", async (req, res) => {
     const chatId = String(message.chat.id);
     const nomeUsuario = message.from?.first_name || "Equipe";
     const textoMensagem = message.text.trim().toLowerCase();
+
+    if (textoMensagem === '!proximos' && String(chatId) === String(ADMIN_CHAT_ID)) {
+      await listaProximosDias(chatId);
+      return;
+    }
 
     if (textoMensagem === '!registro' && String(chatId) === String(ADMIN_CHAT_ID)) {
       await resumoDoDia(chatId);

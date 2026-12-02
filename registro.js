@@ -251,6 +251,58 @@ export async function resumoDoDia(destino) {
   await enviar(destino, msg, true);
 }
 
+// ---------- 4. lista da noite: clientes dos próximos 2 dias ----------
+function nomeCliente(desc) {
+  let n = (desc || "").split("\n")[0].trim();
+  n = n.replace(/#/g, " ").replace(/\baluguel\b/gi, " ")
+       .replace(/\s*(\+?55)?[\s(]*\d{2}[\s).-]*\d.*$/, "").replace(/\s*R\$.*/i, "");
+  return n.replace(/\s+/g, " ").trim() || "(sem nome na descrição)";
+}
+function estudio(summary) {
+  let s = (summary || "").toUpperCase().replace(/PR[EÉ]/g, " ")
+    .replace(/\d{1,2}\s*[:.;]?\s*\d{0,2}\s*[-–/]\s*\d{1,2}\s*[:.;]?\s*\d{0,2}/g, " ")
+    .replace(/[\/*#.\-–]/g, " ").replace(/\s+/g, " ").trim().split(" ");
+  return ["AB", "A", "B", "C", "D", "1", "2", "3"].find((c) => s.includes(c)) || "?";
+}
+export async function listaProximosDias(destino) {
+  if (!orig) return;
+  const hojeSP = new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+  const ini = new Date(`${hojeSP}T00:00:00-03:00`); ini.setDate(ini.getDate() + 1);
+  const fim = new Date(ini); fim.setDate(fim.getDate() + 2);
+  const dias = {};
+  for (const calId of calIds.slice(0, 2)) {
+    const itens = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
+    for (const ev of itens) {
+      if (!ev.start?.dateTime) continue;
+      const i = new Date(ev.start.dateTime), f = new Date(ev.end.dateTime);
+      const dia = i.toLocaleDateString("en-CA", { timeZone: TZ });
+      const h = (d) => d.toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
+      const desc = ev.description || "";
+      const titulo = ev.summary || "";
+      const asterisco = titulo.includes("*") || desc.includes("*");
+      const pre = /pr[eé](\W|$)/i.test(titulo);
+      const pago = /pago|pix|cr[eé]dito/i.test(desc);
+      let linha = `${asterisco ? "⭐ " : "• "}${h(i)}–${h(f)} · Estúdio ${estudio(titulo)} (${nomes[calId]}) · ${nomeCliente(desc)}`;
+      linha += pre ? " · PRÉ (sem sinal)" : pago ? " · pago" : "";
+      if (asterisco) {
+        const pedidos = desc.split("\n").slice(1).map((l) => l.trim())
+          .filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l));
+        if (pedidos.length) linha += `\n     pedido: ${pedidos.join(" · ").slice(0, 300)}`;
+      }
+      (dias[dia] = dias[dia] || []).push({ t: i.getTime(), linha });
+    }
+  }
+  let msg = "🌙 Clientes dos próximos 2 dias (confira com o WhatsApp)\n⭐ = reserva com asterisco (tem pedido)";
+  for (let k = 0; k < 2; k++) {
+    const d = new Date(ini); d.setDate(d.getDate() + k);
+    const chave = d.toLocaleDateString("en-CA", { timeZone: TZ });
+    const cab = d.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "long", day: "2-digit", month: "2-digit" });
+    const l = (dias[chave] || []).sort((a, b) => a.t - b.t).map((x) => x.linha);
+    msg += `\n\n📅 ${cab.toUpperCase()}\n${l.length ? l.join("\n") : "nenhuma reserva"}`;
+  }
+  await enviar(destino, msg, true);
+}
+
 // ---------- ligar ----------
 export async function iniciarRegistro(opcoes) {
   ({ calIds, nomes, enviar, adminChat } = opcoes);
@@ -272,6 +324,7 @@ export async function iniciarRegistro(opcoes) {
   try { await carregarSnapshot(); } catch (e) { console.error("Registro: erro ao carregar agendas:", e.message); }
   ultimaVolta = new Date();
   setInterval(() => vigiar().catch((e) => console.error("Registro (vigia):", e.message)), VIGIA_MIN * 60 * 1000);
+  cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
   cron.schedule("0 22 * * *", () => resumoDoDia(adminChat).catch((e) => console.error("Registro (resumo):", e.message)), { timezone: TZ });
   console.log("📒 Registro da agenda ligado.");
 }
