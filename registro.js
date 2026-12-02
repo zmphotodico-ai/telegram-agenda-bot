@@ -352,7 +352,9 @@ const CAB_MES = ["Mês", "Reservas", "Horas", "Valor final (tabela)", "Pago (ano
 export async function atualizarReservas() {
   if (!sheets || !orig) return;
   const agora = new Date();
-  const ini = new Date(agora.getFullYear(), agora.getMonth() - 1, 1); // desde o 1º dia do mês passado
+  const [ano, mes] = agora.toLocaleDateString("en-CA", { timeZone: TZ }).split("-").map(Number);
+  const pm = mes === 1 ? [ano - 1, 12] : [ano, mes - 1];
+  const ini = new Date(`${pm[0]}-${String(pm[1]).padStart(2, "0")}-01T00:00:00-03:00`); // 1º dia do mês passado, hora de SP
   const fim = new Date(agora.getTime() + 90 * 86400000);
   const linhas = [], meses = {};
   for (const [idx, calId] of calIds.entries()) {
