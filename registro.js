@@ -355,7 +355,7 @@ export function lerPagamentos(desc) {
     l = l.trim();
     const semCliente = idx === 0 ? l.replace(cliente, " ") : l; // cliente chamado Felipe não conta
     if (!l || /^\[cobrado|^\[cancelado/i.test(l)) continue;
-    if (!/pago|pix|cr[eé]dito|cart[aã]o|d[eé]bito|dinheiro|esp[eé]cie|antecipado|\blink\b/i.test(l)) continue;
+    if (!/pago|pix|qr ?code|cr[eé]dito|cart[aã]o|d[eé]bito|dinheiro|esp[eé]cie|antecipado|\blink\b/i.test(l)) continue;
     notas.push(l);
     const limpa = l.replace(/\+?\d[\d\s().-]{7,}\d/g, " ")            // telefones
                    .replace(/\d{1,2}\/\d{1,2}(\/\d{2,4})?/g, " ");    // datas
@@ -363,11 +363,11 @@ export function lerPagamentos(desc) {
       const n = parseFloat(m[1].replace(",", "."));
       if (n >= 10 && n < 20000) { pago += n; if (FELIPE_RE.test(semCliente)) felipe += n; }
     }
-    if (/pix/i.test(l)) formas.add("Pix");
+    if (/pix|qr ?code/i.test(l)) formas.add("Pix");
     if (/cr[eé]dito|cart[aã]o|\blink\b/i.test(l)) formas.add("Cartão");
     if (/d[eé]bito/i.test(l)) formas.add("Débito");
     if (/dinheiro|esp[eé]cie/i.test(l)) formas.add("Dinheiro");
-    if (!/pix|cr[eé]dito|cart[aã]o|\blink\b|d[eé]bito|dinheiro|esp[eé]cie/i.test(l)) formas.add("não anotado");
+    if (!/pix|qr ?code|cr[eé]dito|cart[aã]o|\blink\b|d[eé]bito|dinheiro|esp[eé]cie/i.test(l)) formas.add("não anotado");
   }
   const fx = (desc || "").match(/\[fechamento[^\]]*\]/i);
   if (fx) {
