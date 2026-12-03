@@ -270,6 +270,7 @@ export async function resumoDoDia(destino) {
 // ---------- 4. lista da noite: clientes dos próximos 2 dias ----------
 function nomeCliente(desc) {
   let n = (desc || "").split("\n")[0].trim();
+  if (/^(R\$\s*)?\d+([.,]\d+)?\s*(reais\s*)?(pago|pix|cr[eé]dito|cart[aã]o|d[eé]bito|dinheiro)/i.test(n)) n = ""; // 1ª linha é pagamento, não nome
   n = n.replace(/#/g, " ").replace(/\baluguel\b/gi, " ")
        .replace(/\s*(\+?55)?[\s(]*\d{2}[\s).-]*\d.*$/, "").replace(/\s*R\$.*/i, "");
   return n.replace(/\s+/g, " ").trim() || "(sem nome na descrição)";
@@ -454,22 +455,63 @@ const fech = new Map(); // chatId → { fila, i, dados, msgId, dia, total }
 function brl(n) { return "R$ " + Number(n).toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 }); }
 function temTelefone(txt) { return /(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/.test(txt || ""); }
 
+// diagnóstico de uma reserva: o que está anotado e o que precisa de revisão
+function revisarReserva(ev, calId) {
+  const desc = ev.description || "", titulo = ev.summary || "";
+  const p = lerPagamentos(desc), v = valorTabela(ev, calId) || {};
+  const avisos = [];
+  if (p.naoVeio) return { p, v, avisos, ok: true };
+  if (/pr[eé](\W|$)/i.test(titulo)) avisos.push("ainda está como pré");
+  if (!p.pago) avisos.push("sem pagamento anotado");
+  else {
+    if (!p.totalFechado && v.total && p.pago < v.total) avisos.push(`falta ${brl(v.total - p.pago)} pela tabela`);
+    const fs = (p.formas || "").split(" + ").filter((x) => x && x !== "não anotado");
+    if (!fs.length) avisos.push("sem forma de pagamento");
+  }
+  if (nomeCliente(desc).startsWith("(sem nome")) avisos.push("sem nome");
+  if (!temTelefone(desc + " " + titulo)) avisos.push("sem telefone");
+  return { p, v, avisos, ok: !avisos.length };
+}
+
+// fechamento: UMA mensagem com todas as reservas do dia; ⚠️ no que precisa revisar.
+// O botão "Corrigir os ⚠️" abre as perguntas só das reservas marcadas.
 export async function iniciarFechamento(chatId, diasAtras = 1) {
   if (!orig || !tg) return;
   const hojeSP = new Date().toLocaleDateString("en-CA", { timeZone: TZ });
   const ini = new Date(`${hojeSP}T00:00:00-03:00`); ini.setDate(ini.getDate() - diasAtras);
   const fim = new Date(ini); fim.setDate(fim.getDate() + 1);
-  const fila = [];
+  const todas = [];
   for (const calId of calIds.slice(0, 2)) {
     const itens = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
-    for (const ev of itens) if (ev.start?.dateTime && !/\[fechamento/i.test(ev.description || "")) fila.push({ calId, ev });
+    for (const ev of itens) if (ev.start?.dateTime) todas.push({ calId, ev });
   }
-  fila.sort((a, b) => new Date(a.ev.start.dateTime) - new Date(b.ev.start.dateTime));
+  todas.sort((a, b) => new Date(a.ev.start.dateTime) - new Date(b.ev.start.dateTime));
   const dia = ini.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "long", day: "2-digit", month: "2-digit" });
-  if (!fila.length) return enviar(chatId, `🧾 Fechamento de ${dia}: nenhuma reserva para conferir.`, true);
-  fech.set(String(chatId), { fila, i: 0, dados: {}, dia, total: 0, feitos: 0 });
-  await enviar(chatId, `🧾 Fechamento de ${dia}: ${fila.length} reserva(s). Vou perguntar uma por uma.`, true);
-  await perguntar(chatId);
+  if (!todas.length) return enviar(chatId, `🧾 Fechamento de ${dia}: nenhuma reserva.`, true);
+  const h = (d) => d.toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" }).replace(":00", "h");
+  const fila = [];
+  let tab = 0, pago = 0, fel = 0;
+  const linhas = todas.map(({ calId, ev }) => {
+    const r = revisarReserva(ev, calId);
+    if (!r.ok && !/\[fechamento/i.test(ev.description || "")) fila.push({ calId, ev });
+    tab += r.v.total || 0; pago += r.p.pago || 0; fel += r.p.felipe || 0;
+    const uni = calId === calIds[1] ? "BV" : "Acl";
+    let l = `${r.ok ? "✅" : "⚠️"} ${h(new Date(ev.start.dateTime))}–${h(new Date(ev.end.dateTime))} · ${uni} ${estudio(ev.summary)} · ${nomeCliente(ev.description)}`;
+    if (r.p.naoVeio) return l + "\n     não veio";
+    l += `\n     tabela ${r.v.total ? brl(r.v.total) : "?"} · pago ${r.p.pago ? brl(r.p.pago) : "—"}${r.p.formas ? ` (${r.p.formas.replace(/não anotado \+ |\+ não anotado/g, "").trim() || "?"})` : ""}${r.p.felipe ? ` · Felipe ${brl(r.p.felipe)}` : ""}`;
+    if (r.avisos.length) l += `\n     👉 ${r.avisos.join(", ")}`;
+    return l;
+  });
+  const n = linhas.filter((l) => l.startsWith("⚠️")).length;
+  const texto = `🧾 Fechamento de ${dia}\n${todas.length} reserva(s) · tabela ${brl(tab)} · pago ${brl(pago)}${fel ? ` · Felipe ${brl(fel)}` : ""}\n` +
+    `${n ? `⚠️ ${n} para revisar` : "✅ tudo certo"}\n\n${linhas.join("\n\n")}` +
+    (n ? "\n\nCorrija direto na agenda ou toque no botão para eu perguntar só os ⚠️." : "");
+  fech.set(String(chatId), { fila, i: 0, dados: {}, dia, total: 0, feitos: 0, parado: true });
+  for (let k = 0; k < texto.length; k += 3900) {
+    const ultimo = k + 3900 >= texto.length;
+    await tg("sendMessage", { chat_id: chatId, text: texto.slice(k, k + 3900),
+      reply_markup: ultimo && fila.length ? { inline_keyboard: [[{ text: `Corrigir os ⚠️ (${fila.length})`, callback_data: "fx:ir" }]] } : undefined });
+  }
 }
 
 function cartao(f) {
@@ -485,7 +527,7 @@ function cartao(f) {
 
 async function perguntar(chatId) {
   const f = fech.get(String(chatId));
-  if (!f) return;
+  if (!f || f.parado) return;
   if (f.i >= f.fila.length) {
     fech.delete(String(chatId));
     await enviar(chatId, `✅ Fechamento de ${f.dia} concluído: ${f.feitos} reserva(s) fechada(s), total ${brl(f.total)}.`, true);
@@ -541,6 +583,7 @@ export async function botaoFechamento(cq) {
   await tg("answerCallbackQuery", { callback_query_id: cq.id });
   if (!f) return enviar(chatId, "Esse fechamento já terminou. Mande !fechamento para começar de novo.", true);
   const [, acao, valor] = String(cq.data).split(":");
+  if (acao === "ir") { f.parado = false; return perguntar(chatId); }
   if (acao === "parar") { fech.delete(chatId); return enviar(chatId, `⏹️ Fechamento parado. Faltaram ${f.fila.length - f.i} reserva(s). Mande !fechamento para retomar.`, true); }
   if (acao === "pular") { f.i++; f.dados = {}; return perguntar(chatId); }
   if (acao === "nv") { f.dados = { naoVeio: true }; return gravarFechamento(chatId, f); }
@@ -552,7 +595,7 @@ export async function botaoFechamento(cq) {
 // resposta digitada durante o fechamento; devolve true se a mensagem era para ele
 export async function textoFechamento(chatId, texto) {
   const f = fech.get(String(chatId));
-  if (!f || !f.dados.esperando) return false;
+  if (!f || f.parado || !f.dados.esperando) return false;
   const d = f.dados, t = texto.trim();
   if (d.esperando === "total") {
     const n = parseFloat(t.replace(/[^\d,.]/g, "").replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
@@ -598,6 +641,6 @@ export async function iniciarRegistro(opcoes) {
   cron.schedule("30 9 * * *", () => iniciarFechamento(adminChat).catch((e) => console.error("Registro (fechamento):", e.message)), { timezone: TZ });
   cron.schedule("0 21 * * 0", () => felipeDaSemana(adminChat).catch((e) => console.error("Registro (felipe):", e.message)), { timezone: TZ });
   cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
-  cron.schedule("0 22 * * *", () => resumoDoDia(adminChat).catch((e) => console.error("Registro (resumo):", e.message)), { timezone: TZ });
+  // resumo das 22h desligado a pedido (03/12): o registro continua na planilha e no comando !registro
   console.log("📒 Registro da agenda ligado.");
 }
