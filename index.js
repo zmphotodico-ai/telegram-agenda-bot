@@ -2,7 +2,7 @@ import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
 import cron from "node-cron";
-import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias, atualizarReservas, iniciarFechamento, botaoFechamento, textoFechamento, felipeDaSemana } from "./registro.js";
+import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias, atualizarReservas, iniciarFechamento, botaoFechamento, textoFechamento, felipeDaSemana, lerPagamentos } from "./registro.js";
 
 const app = express();
 app.use("/pedido", express.json({ limit: "2kb" })); // pedido do site: corpo pequeno
@@ -1178,7 +1178,7 @@ const COR_POR_ESTUDIO = { C: "1", D: "4", "2": "2", "3": "7" };
 // dados.obs: linha extra na descrição; dados.antecipadoPago: "R$ 66,67" → reserva paga ("antecipado R$ 66,67 pago")
 function montarEvento(dados) {
   const hTitulo = (h, m) => (m ? `${h}:${String(m).padStart(2, "0")}` : `${h}`);
-  const pago = dados.pago || dados.antecipadoPago;
+  const pago = dados.pago || dados.antecipadoPago || dados.jaPago;
   const titulo = `${hTitulo(dados.h1, dados.m1)}-${hTitulo(dados.h2, dados.m2)}/${dados.estudio}${pago ? "" : " pré"}`;
   let descricao = dados.nome;
   if (dados.telefone) descricao += ` ${dados.telefone}`;
@@ -1988,6 +1988,7 @@ app.post("/webhook", async (req, res) => {
     if (req.body.callback_query) {
       if (String(req.body.callback_query.data || "").startsWith("fx:")) await botaoFechamento(req.body.callback_query);
       else if (String(req.body.callback_query.data || "").startsWith("ag:")) await tratarBotaoAgendamento(req.body.callback_query);
+      else if (String(req.body.callback_query.data || "").startsWith("pg:")) await tratarBotaoPago(req.body.callback_query);
       else await tratarBotaoPedido(req.body.callback_query);
       return;
     }
@@ -2228,6 +2229,7 @@ app.post("/webhook", async (req, res) => {
           "!status — diz se o respondedor está ligado\n" +
           "!ativar / !desativar — liga/desliga o respondedor\n" +
           "!agendar — cria direto, numa linha só (ex.: !agendar amanhã 14-16 C Maria 11999998888). Sem tipo = pré; acrescente pago 150, zm ou zm2. Várias datas: !agendar 20/10 e 27/10 14-16 C Maria. Vários estúdios: !agendar 20/10 14-16 estúdios 1, 2 e 3 Maria\n" +
+          "!pago — anota o valor pago de qualquer reserva já marcada (ex.: !pago 8/12 17h A 80 pix). Também tem o botão 💵 Reserva paga na confirmação do !agendar\n" +
           "!alterar — muda o último agendamento seu (ou responda à confirmação): !alterar 15-17 · !alterar sábado · !alterar estúdio D · !alterar pago 150 · !alterar tel 11999998888 · !alterar nome Ana\n" +
           "Cole a mensagem do site (Gostaria de reservar o Estúdio...) para agendar direto\n" +
           "!meuid — mostra seu ID\n\n" +
@@ -2765,6 +2767,18 @@ function hojeEmSP() {
   return dataISOemSP(Date.now());
 }
 
+// valor de dinheiro escrito pela equipe; não pega pedaço de data (8/12) nem de telefone
+const NUM_VALOR = "(?<![\\p{L}\\d/.,])(\\d{1,5}(?:[.,]\\d{1,2})?)(?![\\d/])(?!h|\\s*(?:[-–:]|[àa]s(?![\\p{L}])|at[ée](?![\\p{L}]))\\s*\\d)";
+const REGEX_VALOR_PAGO = [
+  new RegExp(`(?<![\\p{L}\\d])(?:r\\$\\s*)?${NUM_VALOR}\\s*(?:reais\\s*)?pagos?(?![\\p{L}\\d])`, "iu"),
+  new RegExp(`(?<![\\p{L}\\d])pagos?\\s*:?\\s*(?:r\\$\\s*)?${NUM_VALOR}`, "iu"),
+  new RegExp(`(?<![\\p{L}\\d])r\\$\\s*${NUM_VALOR}`, "iu"),
+];
+// "80,00" → "80" · "80,5" → "80.5"
+function valorLimpo(v) {
+  return String(parseFloat(String(v).replace(",", ".")));
+}
+
 // "20/10" → "2026-10-20" (ano que vem se a data já passou há mais de 7 dias); null se a data não existe
 function dataDeDiaMes(dia, mes, ano, hojeISO) {
   const p = (n) => String(n).padStart(2, "0");
@@ -2792,8 +2806,9 @@ function lerTextoAgendamento(texto, { nomeComPalavra = false } = {}) {
   // "nome Ana Paula" (no !alterar): vai até o fim da linha
   if (nomeComPalavra) tirar(re("nome\\s*:?\\s+(.+)$"), m => { out.nome = m[1].trim(); });
   tirar(re("ok15", "g"), () => {}); // ok15 não é mais preciso; se alguém escrever por hábito, não vira nome
-  tirar(re("pago\\s*(?:r\\$\\s*)?(\\d+(?:[.,]\\d{1,2})?)"), m => { out.tipo = "pago"; out.pago = m[1].replace(",", "."); });
-  tirar(re("pago"), () => { if (!out.tipo) out.tipo = "pago"; });
+  // valor pago: "pago 80", "pago R$ 80", "R$ 80 pago", "80 pago", "80,00 pago" ou só "R$80"
+  for (const rx of REGEX_VALOR_PAGO) tirar(rx, m => { out.tipo = "pago"; out.pago = valorLimpo(m[1]); });
+  tirar(re("pagos?"), () => { if (!out.tipo) out.tipo = "pago"; });
   tirar(re("zm2"), () => { out.tipo = "zm2"; });
   tirar(re("zm"), () => { out.tipo = out.tipo || "zm"; });
   tirar(re("pr[eé](?:-reserva)?"), () => { out.tipo = out.tipo || "pre"; });
@@ -2865,6 +2880,7 @@ async function buscarTelefoneSeguro(nome) {
 }
 
 function rotuloTipo(c) {
+  if (c.jaPago && c.tipo !== "pago") return c.jaPago;
   if (c.tipo === "pago") return `pago R$${c.pago}`;
   if (c.tipo === "zm") return "zm (não cobrar)";
   if (c.tipo === "zm2") return "zm2 (confirmar presença)";
@@ -2899,7 +2915,7 @@ function montarReserva(dataISO, horario, estudio) {
 }
 
 function dadosDoEventoBot(r, c) {
-  return { ...r, nome: c.nome, telefone: c.telefone || "", pago: c.tipo === "pago" ? c.pago : null, naoCobrar: c.tipo === "zm", confirmarPresenca: c.tipo === "zm2" };
+  return { ...r, nome: c.nome, telefone: c.telefone || "", pago: c.tipo === "pago" ? c.pago : null, naoCobrar: c.tipo === "zm", confirmarPresenca: c.tipo === "zm2", jaPago: !!c.jaPago && c.tipo !== "pago" };
 }
 
 function motivoDaRecusa(regra, r) {
@@ -2912,7 +2928,11 @@ function motivoDaRecusa(regra, r) {
 }
 
 function tecladoAgendamento(rid) {
-  return { inline_keyboard: [[{ text: "✏️ Alterar", callback_data: `ag:alt:${rid}` }, { text: "↩️ Desfazer", callback_data: `ag:des:${rid}` }]] };
+  const linhas = [[{ text: "✏️ Alterar", callback_data: `ag:alt:${rid}` }, { text: "↩️ Desfazer", callback_data: `ag:des:${rid}` }]];
+  const a = agendamentosBot.get(rid);
+  const pagar = a && a.c.tipo !== "pago" && !a.c.jaPago && botaoReservaPaga(a.calId, a.eventoId);
+  if (pagar) linhas.push([pagar]);
+  return { inline_keyboard: linhas };
 }
 
 async function enviarConfirmacaoAgendamento(rid, prefixo, extra = "") {
@@ -3105,7 +3125,7 @@ async function alterarAgendamento(chatId, userId, texto, rid) {
     const c = { ...a.c };
     if (mud.nome) c.nome = mud.nome;
     if (mud.telefone !== null) c.telefone = mud.telefone;
-    if (mud.tipo) { c.tipo = mud.tipo; c.pago = mud.tipo === "pago" ? mud.pago : null; }
+    if (mud.tipo) { c.tipo = mud.tipo; c.pago = mud.tipo === "pago" ? mud.pago : null; c.jaPago = null; }
 
     let regra;
     try {
@@ -3180,6 +3200,250 @@ async function tratarBotaoAgendamento(cq) {
   }
 }
 
+// =====================================================================
+// RESERVA PAGA — botão "💵 Reserva paga" na confirmação do !agendar e comando !pago
+//   !pago 8/12 17h A 80 pix → acha a reserva por data, horário e estúdio (qualquer uma, até as
+//   criadas direto no Google Agenda), mostra qual é e só grava depois do toque da equipe.
+// Grava: tira o "pré" do título e acrescenta na descrição "R$80 pago · pix"
+// (o formato que a planilha e o fechamento já leem). Nunca apaga nada.
+// =====================================================================
+const fluxosPago = new Map();     // token → { chatId, userId, calId, eventId, candidatos, valor, forma, msgId, criado }
+const valorPagoPendente = {};     // "chat:pessoa" → token (esperando o valor digitado)
+const FORMAS_PAGO = { pix: "pix", cartao: "cartão", debito: "débito", dinheiro: "dinheiro", nd: "" };
+
+function botaoReservaPaga(calId, eventId) {
+  const ci = CALENDAR_IDS.indexOf(calId);
+  const data = `pg:ini:${ci}:${eventId}`;
+  return ci >= 0 && eventId && data.length <= 64 ? { text: "💵 Reserva paga", callback_data: data } : null;
+}
+
+function reaisCurto(v) {
+  const n = parseFloat(v);
+  return "R$" + (Number.isInteger(n) ? String(n) : n.toFixed(2).replace(".", ","));
+}
+
+function horaSP(d) {
+  return new Date(d).toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", minute: "2-digit" });
+}
+
+// "ter 08/12 · 17:00–20:00 · Estúdio A (Aclimação) · Kouth · pré"
+function resumoEventoPago(ev) {
+  const ini = new Date(ev.start.dateTime || ev.start.date);
+  const iso = dataISOemSP(ini.getTime());
+  const dw = new Date(`${iso}T12:00:00-03:00`).getUTCDay();
+  const partes = [`${DIAS_CURTOS[dw]} ${iso.slice(8, 10)}/${iso.slice(5, 7)}`, `${horaSP(ini)}–${horaSP(ev.end.dateTime || ev.end.date)}`, rotuloEstudioEvento(ev), extrairNome(ev) || "sem nome"];
+  if (/pr[eé](?![\p{L}])/iu.test(ev.summary || "")) partes.push("pré");
+  return partes.join(" · ");
+}
+
+function linhaPagamento(f) {
+  return `${reaisCurto(f.valor)} pago` + (f.forma ? ` · ${f.forma}` : "");
+}
+
+async function lerEventoPago(f) {
+  return (await calendar.events.get({ calendarId: f.calId, eventId: f.eventId })).data;
+}
+
+// manda (ou atualiza) a mensagem do passo atual: escolher a reserva → valor → forma → confirmar
+async function mostrarPassoPago(token) {
+  const f = fluxosPago.get(token);
+  if (!f) return;
+  const b = (text, acao, extra = "") => ({ text, callback_data: `pg:${acao}:${token}${extra ? ":" + extra : ""}` });
+  const cancelar = b("✖️ Cancelar", "x");
+  let texto, teclado;
+  if (!f.eventId) {
+    texto = f.aviso ? `${f.aviso}\nQual delas?` : "💵 Achei mais de uma reserva. Qual delas?";
+    teclado = f.candidatos.map((c, i) => [b(c.rotulo.slice(0, 60), "esc", String(i))]).concat([[cancelar]]);
+  } else {
+    let ev;
+    try { ev = await lerEventoPago(f); } catch (e) {
+      fluxosPago.delete(token);
+      return sendMessage(f.chatId, `Não achei essa reserva no Google Agenda (${e.message}). Nada foi gravado.`, true);
+    }
+    const jaAnotado = lerPagamentos(ev.description || "");
+    const cab = `💵 Reserva paga\n${resumoEventoPago(ev)}` + (jaAnotado.notas ? `\nJá anotado: ${jaAnotado.notas}` : "\nNenhum pagamento anotado ainda.");
+    if (f.valor == null) {
+      const tab = calcularValores(ev, f.calId === CALENDAR_IDS[0]);
+      const sugestoes = [];
+      if (tab) {
+        sugestoes.push(b(`${reaisCurto(tab.sinal)} (sinal 1/3)`, "v", String(tab.sinal)));
+        if (tab.total !== tab.sinal) sugestoes.push(b(`${reaisCurto(tab.total)} (total)`, "v", String(tab.total)));
+      }
+      texto = `${cab}\n\nQual valor foi pago?` + (tab ? " (sugestões pela tabela, sem saber o nº de pessoas)" : "");
+      teclado = [sugestoes, [b("✍️ Outro valor", "outro")], [cancelar]].filter(l => l.length);
+    } else if (f.forma == null) {
+      texto = `${cab}\n\nValor: ${reaisCurto(f.valor)}. Como pagou?`;
+      teclado = [[b("Pix", "f", "pix"), b("Cartão", "f", "cartao")], [b("Débito", "f", "debito"), b("Dinheiro", "f", "dinheiro")], [b("Não sei", "f", "nd"), cancelar]];
+    } else {
+      texto = `${cab}\n\nVou anotar: "${linhaPagamento(f)}" e tirar o "pré" do título. Confirma?`;
+      teclado = [[b("✅ Confirmar", "ok"), cancelar]];
+    }
+  }
+  const markup = { inline_keyboard: teclado };
+  if (f.msgId) {
+    const r = await telegram("editMessageText", { chat_id: f.chatId, message_id: f.msgId, text: texto, reply_markup: markup });
+    if (r?.ok) return;
+  }
+  const r = await telegram("sendMessage", { chat_id: f.chatId, text: texto, reply_markup: markup });
+  if (r?.result?.message_id) f.msgId = r.result.message_id;
+}
+
+function novoFluxoPago(chatId, userId, dados) {
+  const token = randomBytes(4).toString("hex");
+  fluxosPago.set(token, { chatId: String(chatId), userId: String(userId), valor: null, forma: null, candidatos: [], criado: Date.now(), ...dados });
+  return token;
+}
+
+async function aplicarPago(token) {
+  const f = fluxosPago.get(token);
+  if (!f || f.ocupado) return;
+  f.ocupado = true;
+  try {
+    const ev = await lerEventoPago(f);
+    const linha = linhaPagamento(f);
+    const titulo = (ev.summary || "").replace(/\s*pr[eé](?:-reserva)?(?![\p{L}])/giu, "").replace(/\s+/g, " ").trim() || ev.summary;
+    const descricao = [(ev.description || "").replace(/\s+$/, ""), linha].filter(Boolean).join("\n");
+    await calendar.events.patch({ calendarId: f.calId, eventId: f.eventId, requestBody: { summary: titulo, description: descricao } });
+    // agendamento feito pelo !agendar: o !alterar depois não pode devolver o "pré"
+    for (const a of agendamentosBot.values()) if (a.eventoId === f.eventId && a.c.tipo !== "pago") a.c.jaPago = linha;
+    fluxosPago.delete(token);
+    const fim = `✅ Anotado: ${resumoEventoPago({ ...ev, summary: titulo, description: descricao })} · ${linha}`;
+    const r = f.msgId && await telegram("editMessageText", { chat_id: f.chatId, message_id: f.msgId, text: fim, reply_markup: { inline_keyboard: [] } });
+    if (!r?.ok) await sendMessage(f.chatId, fim, true);
+  } catch (e) {
+    f.ocupado = false;
+    await sendMessage(f.chatId, `❌ Não consegui gravar o pagamento (${e.message}). Nada foi alterado.`, true);
+  }
+}
+
+async function tratarBotaoPago(cq) {
+  const responder = (text, show_alert = false) => telegram("answerCallbackQuery", { callback_query_id: cq.id, text, show_alert });
+  const [, acao, a1, a2] = String(cq.data || "").split(":");
+  const chatId = String(cq.message?.chat?.id || "");
+  const userId = String(cq.from?.id || "");
+  if (!podeAgendar(userId) && !podeAgendar(chatId)) return responder("Só a equipe autorizada pode usar estes botões.", true);
+  if (acao === "ini") {
+    const calId = CALENDAR_IDS[parseInt(a1)];
+    if (!calId || !a2) return responder("Botão inválido.", true);
+    await responder();
+    await mostrarPassoPago(novoFluxoPago(chatId, userId, { calId, eventId: a2 }));
+    return;
+  }
+  const f = fluxosPago.get(a1);
+  if (!f) return responder("Esse pedido expirou. Toque de novo em 💵 Reserva paga ou use !pago.", true);
+  await responder();
+  if (acao === "x") {
+    fluxosPago.delete(a1);
+    if (f.msgId) await telegram("editMessageText", { chat_id: f.chatId, message_id: f.msgId, text: "Ok, nada foi gravado. 👍", reply_markup: { inline_keyboard: [] } });
+    return;
+  }
+  if (acao === "esc") {
+    const c = f.candidatos[parseInt(a2)];
+    if (!c) return;
+    Object.assign(f, { calId: c.calId, eventId: c.eventId });
+  } else if (acao === "v") f.valor = valorLimpo(a2);
+  else if (acao === "outro") {
+    valorPagoPendente[`${chatId}:${userId}`] = a1;
+    await sendMessage(chatId, "✍️ Digite o valor pago (ex.: 80 ou 66,50):", true);
+    return;
+  } else if (acao === "f") f.forma = FORMAS_PAGO[a2] ?? "";
+  else if (acao === "ok") return aplicarPago(a1);
+  await mostrarPassoPago(a1);
+}
+
+// "!pago 8/12 17h A 80 pix" → { datas, h, m, estudio, valor, forma, nome }
+function lerTextoPago(texto) {
+  const hoje = hojeEmSP();
+  let t = ` ${String(texto || "").replace(/\s+/g, " ")} `;
+  const out = { datas: [], h: null, m: null, estudio: null, valor: null, forma: null, nome: "" };
+  const tirar = (regex, fn) => { t = t.replace(regex, (...m) => { fn(m); return " ¦ "; }); };
+  tirar(/(?<![\d/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?(?![\d/])/g, m => {
+    const iso = dataDeDiaMes(parseInt(m[1]), parseInt(m[2]), m[3] ? parseInt(m[3]) : null, hoje);
+    if (iso) out.datas.push(iso);
+  });
+  tirar(re("anteontem"), () => out.datas.push(somarDiasISO(hoje, -2)));
+  tirar(re("ontem"), () => out.datas.push(somarDiasISO(hoje, -1)));
+  tirar(re("amanh[ãa]"), () => out.datas.push(somarDiasISO(hoje, 1)));
+  tirar(re("hoje"), () => out.datas.push(hoje));
+  tirar(re("(domingo|segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado)(?:-feira)?"), m => out.datas.push(proximoDiaDaSemana(hoje, DIAS_POR_NOME[normalizar(m[1])])));
+  // horário: "17-20", "17h às 20h", "17:00" ou "17h" (vale o início)
+  tirar(/(?<![\d/])(\d{1,2})(?:[:h](\d{2}))?h?\s*(?:-|–|às|as|até|ate)\s*\d{1,2}(?:[:h]\d{2})?h?(?![\d/])/iu, m => { out.h = parseInt(m[1]); out.m = parseInt(m[2] || "0"); });
+  if (out.h === null) tirar(/(?<![\d/.,$])(\d{1,2})(?::(\d{2})|h(\d{2})?)(?![\d/])/iu, m => { out.h = parseInt(m[1]); out.m = parseInt(m[2] || m[3] || "0"); });
+  for (const rx of REGEX_VALOR_PAGO) tirar(rx, m => { if (out.valor === null) out.valor = valorLimpo(m[1]); });
+  tirar(re("pagos?", "g"), () => {});
+  tirar(re("(pix|qr ?code|cart[aã]o|cr[eé]dito|d[eé]bito|dinheiro|esp[eé]cie)"), m => {
+    const n = normalizar(m[1]);
+    out.forma = /pix|qr/.test(n) ? "pix" : /debito/.test(n) ? "débito" : /dinheiro|especie/.test(n) ? "dinheiro" : "cartão";
+  });
+  tirar(/(?<![\p{L}\d])(?:est[úu]dio|est\.?)\s*(ab|[abcd]|[123])(?![\p{L}\d])/iu, m => { out.estudio = m[1].toUpperCase(); });
+  if (!out.estudio) tirar(/(?<![\p{L}\d/])(ab|[abcd]|[123])(?![\p{L}\d/])/iu, m => { out.estudio = m[1].toUpperCase(); });
+  // números soltos: o primeiro que cabe como hora é a hora; o que sobrar é o valor
+  tirar(/(?<![\p{L}\d/])(\d{1,5}(?:[.,]\d{1,2})?)(?![\p{L}\d/])/gu, m => {
+    const n = parseFloat(m[1].replace(",", "."));
+    if (out.h === null && Number.isInteger(n) && n >= 5 && n <= 23) { out.h = n; out.m = 0; }
+    else if (out.valor === null) out.valor = valorLimpo(m[1]);
+  });
+  out.nome = t.split("¦").join(" ").split(/\s+/).filter(p => p.length >= 3 && !PALAVRAS_DE_LIGACAO.has(p.toLowerCase())).join(" ");
+  return out;
+}
+
+async function comandoPago(chatId, userId, texto) {
+  const p = lerTextoPago(texto);
+  if (!p.datas.length) {
+    await sendMessage(chatId, "Escreva a data, o horário e o estúdio da reserva. Ex.:\n!pago 8/12 17h A 80 pix\n!pago hoje 15h 1 R$ 50 pago\n(o valor e a forma são opcionais: se faltarem, eu pergunto)", true);
+    return;
+  }
+  const dataISO = p.datas[0];
+  const ag = p.estudio ? agendaDoEstudio(p.estudio) : null;
+  const calIds = ag ? [ag.calId] : CALENDAR_IDS.slice(0, 2);
+  const doDia = [];
+  for (const calId of calIds) {
+    const res = await calendar.events.list({
+      calendarId: calId, timeMin: new Date(`${dataISO}T00:00:00-03:00`).toISOString(), timeMax: new Date(`${somarDiasISO(dataISO, 1)}T00:00:00-03:00`).toISOString(),
+      singleEvents: true, orderBy: "startTime",
+    });
+    for (const ev of (res.data.items || [])) {
+      if (ev.status === "cancelled" || !ev.start?.dateTime || /BLOQ|FECHAD|MANUTEN/i.test(ev.summary || "")) continue;
+      doDia.push({ ev, calId });
+    }
+  }
+  const est = (x) => extrairEstudio(x.ev);
+  const minutos = (d) => { const [h, m] = horaSP(d).split(":").map(Number); return h * 60 + m; };
+  let achados = doDia;
+  if (p.estudio) achados = achados.filter(x => est(x) === p.estudio || (["A", "B"].includes(p.estudio) && est(x) === "AB"));
+  if (p.h !== null) {
+    const alvo = p.h * 60 + (p.m || 0);
+    const comeca = achados.filter(x => minutos(x.ev.start.dateTime) === alvo);
+    achados = comeca.length ? comeca : achados.filter(x => minutos(x.ev.start.dateTime) <= alvo && alvo < minutos(x.ev.end.dateTime));
+  }
+  if (p.nome && achados.length > 1) {
+    const porNome = achados.filter(x => normalizar(extrairNome(x.ev) || x.ev.description || "").includes(normalizar(p.nome)));
+    if (porNome.length) achados = porNome;
+  }
+  const dm = `${dataISO.slice(8, 10)}/${dataISO.slice(5, 7)}`;
+  const procurado = [dm, p.h !== null ? `${horaTexto(p.h, p.m || 0)}` : null, p.estudio ? `estúdio ${p.estudio}` : null].filter(Boolean).join(" · ");
+  const dados = { valor: p.valor, forma: p.forma };
+  if (achados.length === 1) {
+    await mostrarPassoPago(novoFluxoPago(chatId, userId, { ...dados, calId: achados[0].calId, eventId: achados[0].ev.id }));
+    return;
+  }
+  const lista = (achados.length ? achados : doDia).slice(0, 12);
+  if (!lista.length) {
+    await sendMessage(chatId, `Não achei nenhuma reserva em ${dm}. Nada foi gravado.`, true);
+    return;
+  }
+  const candidatos = lista.map(x => ({ calId: x.calId, eventId: x.ev.id, rotulo: resumoEventoPago(x.ev).replace(/^\S+ \S+ · /, "") }));
+  const aviso = achados.length ? `💵 Achei ${achados.length} reservas para ${procurado}.` : `💵 Não achei reserva para ${procurado}. Estas são as de ${dm}:`;
+  await mostrarPassoPago(novoFluxoPago(chatId, userId, { ...dados, candidatos, aviso }));
+}
+
+// esquece pedidos de pagamento parados há mais de 6h
+setInterval(() => {
+  for (const [k, f] of fluxosPago) if (Date.now() - f.criado > 6 * 3600 * 1000) fluxosPago.delete(k);
+  for (const [k, tk] of Object.entries(valorPagoPendente)) if (!fluxosPago.has(tk)) delete valorPagoPendente[k];
+}, 3600 * 1000);
+// ===================== fim da reserva paga =====================
+
 // mensagens do !agendar / !alterar. Devolve true quando a mensagem foi tratada aqui.
 async function tratarMensagemAgendamento(message) {
   const chatId = String(message.chat.id);
@@ -3188,6 +3452,23 @@ async function tratarMensagemAgendamento(message) {
   const texto = message.text.trim();
   const tn = texto.toLowerCase();
   const ehComando = tn.startsWith("!");
+
+  // depois do "✍️ Outro valor" (💵 Reserva paga): a próxima mensagem é o valor
+  if (valorPagoPendente[chave] && !ehComando) {
+    const token = valorPagoPendente[chave];
+    const f = fluxosPago.get(token);
+    const v = (texto.match(/\d{1,5}(?:[.,]\d{1,2})?/) || [])[0];
+    if (f && !v) { await sendMessage(chatId, "⚠️ Escreva só o valor (ex.: 80 ou 66,50):", true); return true; }
+    delete valorPagoPendente[chave];
+    if (f) { f.valor = valorLimpo(v); await mostrarPassoPago(token); return true; }
+  }
+  if (ehComando) delete valorPagoPendente[chave];
+
+  if (/^!pago\b/.test(tn)) {
+    try { await comandoPago(chatId, userId, texto.replace(/^!pago\s*/i, "")); }
+    catch (e) { await sendMessage(chatId, `❌ Não consegui ler a agenda agora (${e.message}). Nada foi gravado.`, true); }
+    return true;
+  }
 
   // depois do botão ✏️: a próxima mensagem dessa pessoa é o !alterar daquele agendamento
   if (alterarPendente[chave]) {
