@@ -382,6 +382,11 @@ export function lerPagamentos(desc) {
   return { pago, felipe, formas: [...formas].join(" + "), notas: notas.join(" · ") };
 }
 
+// Reservas até esta data (inclusive) são histórico: o usuário revisou e deu como certas em 04/12/2026.
+// Nelas o "pré" do título é ignorado e não se calcula "falta pagar"; o fechamento vale daqui para frente.
+const HISTORICO_ATE = "2026-12-03";
+const ehHistorico = (ev) => new Date(ev.start?.dateTime || ev.start?.date).toLocaleDateString("en-CA", { timeZone: TZ }) <= HISTORICO_ATE;
+
 const CAB_RES = ["Data", "Dia", "Início", "Fim", "Horas", "Unidade", "Estúdio", "Cliente", "Telefone", "Situação",
   "Sinal (1/3 da tabela)", "Valor final (tabela)", "Pago (anotado)", "Como pagou", "Felipe recebeu", "Falta pagar", "Anotações de pagamento", "Pedido (*)"];
 const CAB_MES = ["Mês", "Reservas", "Horas", "Valor final (tabela)", "Pago (anotado)", "Falta pagar", "Pix", "Cartão", "Débito", "Dinheiro", "Não anotado", "Canceladas", "Canceladas que tinham pago", "Valor pago das canceladas"];
@@ -403,13 +408,14 @@ export async function atualizarReservas() {
       const titulo = ev.summary || "", desc = ev.description || "";
       const cancelada = idx === 2;
       const pp = lerPagamentos(desc);
-      const situacao = cancelada ? "cancelada" : pp.naoVeio ? "não veio" : /pr[eé](\W|$)/i.test(titulo) ? "pré (sem sinal)" : pp.totalFechado ? "fechada" : "confirmada";
+      const hist = !cancelada && ehHistorico(ev);
+      const situacao = cancelada ? "cancelada" : pp.naoVeio ? "não veio" : hist ? "fechada (histórico)" : /pr[eé](\W|$)/i.test(titulo) ? "pré (sem sinal)" : pp.totalFechado ? "fechada" : "confirmada";
       const unidade = cancelada ? (/^[123]$/.test(estudio(titulo)) ? "Bela Vista" : "Aclimação") : nomes[calId];
       const calTabela = cancelada ? calIds[unidade === "Aclimação" ? 0 : 1] : calId;
       const v = { ...(valorTabela(ev, calTabela) || {}) };
       const p = pp;
       if (p.totalFechado) v.total = p.pago; // valor real informado no fechamento
-      const falta = v.total != null && !cancelada ? Math.max(0, v.total - p.pago) : "";
+      const falta = v.total != null && !cancelada && !hist ? Math.max(0, v.total - p.pago) : "";
       const pedido = (titulo + desc).includes("*")
         ? desc.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l)).join(" · ") || "(ver WhatsApp)" : "";
       const tel = ((desc + " " + titulo).match(/(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/) || [""])[0].replace(/\D/g, "");
@@ -460,7 +466,7 @@ function revisarReserva(ev, calId) {
   const desc = ev.description || "", titulo = ev.summary || "";
   const p = lerPagamentos(desc), v = valorTabela(ev, calId) || {};
   const avisos = [];
-  if (p.naoVeio) return { p, v, avisos, ok: true };
+  if (p.naoVeio || ehHistorico(ev)) return { p, v, avisos, ok: true };
   if (/pr[eé](\W|$)/i.test(titulo)) avisos.push("ainda está como pré");
   if (!p.pago) avisos.push("sem pagamento anotado");
   else {
