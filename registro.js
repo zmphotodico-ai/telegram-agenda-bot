@@ -10,8 +10,11 @@ import cron from "node-cron";
 const TZ = "America/Sao_Paulo";
 const SHEET_ID = process.env.REGISTRO_SHEET_ID || "1Kq6KSbsVDlBOVBM7C7YROo9zHb-tXQfD5vytzVOqO_k";
 const LINK_PLANILHA = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/edit`;
-const ABA_REG = "Alterações", ABA_RES = "Reservas e pagamentos", ABA_MES = "Resumo por mês", ABA_FEL = "Felipe por semana";
+const ABA_REG = "Alterações", ABA_RES = "Reservas e pagamentos", ABA_MES = "Resumo por mês", ABA_FEL = "Felipe por semana", ABA_WAG = "Wagner por semana";
 const FELIPE_RE = /felipe|(^|[^a-zà-ú])f[eé](?![a-zà-ú])|bolpato/i; // anotação de pagamento que foi para o Felipe
+// 06/12/2026: todo pagamento em dinheiro fica com o Wagner, que desconta do que o Dionizio deve a ele (acerto toda segunda)
+const DINHEIRO_RE = /dinheiro|esp[eé]cie/i;
+const OUTRA_FORMA_RE = /pix|qr ?code|cr[eé]dito|cart[aã]o|\blink\b|d[eé]bito/i;
 const CABECALHO = ["Data", "Hora", "Quem", "Ação", "Agenda", "Cliente / título", "Antes", "Depois", "O que mudou", "ID do evento"];
 const VIGIA_MIN = 2;          // de quanto em quanto tempo olha as agendas
 const JANELA_BOT_MS = 5 * 60 * 1000; // mudança feita pelo robô: o vigia ignora o mesmo evento por 5 min
@@ -324,8 +327,8 @@ function semanaDe(d) {
   return { chave: seg.toLocaleDateString("en-CA", { timeZone: TZ }), rotulo: `${f(seg)} a ${f(dom)}`, seg, dom };
 }
 
-// resumo do que o Felipe recebeu na semana (domingo 21h e comando !felipe)
-export async function felipeDaSemana(destino, semanasAtras = 0) {
+// o que uma pessoa da equipe recebeu na semana (campo "felipe" ou "wagner" de lerPagamentos)
+async function recebidoNaSemana(destino, semanasAtras, campo, titulo, vazio, rodape) {
   if (!orig) return;
   const s = semanaDe(new Date(Date.now() - semanasAtras * 7 * 86400000));
   const ini = new Date(`${s.chave}T00:00:00-03:00`), fim = new Date(ini.getTime() + 7 * 86400000);
@@ -335,22 +338,32 @@ export async function felipeDaSemana(destino, semanasAtras = 0) {
     const evs = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
     for (const ev of evs) {
       const p = lerPagamentos(ev.description || "");
-      if (!p.felipe || !ev.start?.dateTime) continue;
+      if (!p[campo] || !ev.start?.dateTime) continue;
       const d = new Date(ev.start.dateTime);
-      total += p.felipe;
-      itens.push({ t: d.getTime(), l: `• ${d.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "short", day: "2-digit", month: "2-digit" })} · Estúdio ${estudio(ev.summary)} · ${nomeCliente(ev.description)} · ${brl(p.felipe)}${p.formas ? ` (${p.formas})` : ""}${idx === 2 ? " · cancelada" : ""}` });
+      total += p[campo];
+      itens.push({ t: d.getTime(), l: `• ${d.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "short", day: "2-digit", month: "2-digit" })} · Estúdio ${estudio(ev.summary)} · ${nomeCliente(ev.description)} · ${brl(p[campo])}${p.formas ? ` (${p.formas})` : ""}${idx === 2 ? " · cancelada" : ""}` });
     }
   }
   itens.sort((a, b) => a.t - b.t);
-  await enviar(destino, `💸 Felipe recebeu na semana ${s.rotulo}: ${brl(total)} em ${itens.length} reserva(s)\n\n${itens.map((x) => x.l).join("\n") || "nenhum pagamento anotado para o Felipe"}\n\n(conta o que está anotado como recebido pelo Felipe: no fechamento ou com "Felipe" na anotação do pagamento)`, true);
+  await enviar(destino, `${titulo} ${s.rotulo}: ${brl(total)} em ${itens.length} reserva(s)\n\n${itens.map((x) => x.l).join("\n") || vazio}\n\n${rodape}`, true);
 }
+
+// resumo do que o Felipe recebeu na semana (domingo 21h e comando !felipe)
+export const felipeDaSemana = (destino, semanasAtras = 0) => recebidoNaSemana(destino, semanasAtras, "felipe",
+  "💸 Felipe recebeu na semana", "nenhum pagamento anotado para o Felipe",
+  `(conta o que está anotado como recebido pelo Felipe: no fechamento ou com "Felipe" na anotação do pagamento)`);
+
+// dinheiro que ficou com o Wagner na semana (segunda 9h, semana passada, e comando !wagner)
+export const wagnerDaSemana = (destino, semanasAtras = 0) => recebidoNaSemana(destino, semanasAtras, "wagner",
+  "💵 Wagner pegou em dinheiro na semana", "nenhum pagamento em dinheiro anotado",
+  `👉 Descontar esse valor no pagamento do Wagner.\n(conta todo pagamento anotado como dinheiro: no fechamento ou com "dinheiro" na anotação do pagamento)`);
 
 // ---------- 5. reservas e pagamentos (aba refeita a cada hora) ----------
 // lê o que a equipe anota na descrição: "R$50 pago", "50,00 pago", "R$70 pix", "50 crédito mais 50 pix",
 // "[pago R$50 - 24/11/2026]", "antecipado 50 pago". Soma os valores e junta as formas de pagamento.
 export function lerPagamentos(desc) {
   const notas = [], formas = new Set();
-  let pago = 0, felipe = 0;
+  let pago = 0, felipe = 0, wagner = 0;
   const cliente = nomeCliente(desc);
   for (let [idx, l] of (desc || "").split("\n").entries()) {
     l = l.trim();
@@ -360,9 +373,16 @@ export function lerPagamentos(desc) {
     notas.push(l);
     const limpa = l.replace(/\+?\d[\d\s().-]{7,}\d/g, " ")            // telefones
                    .replace(/\d{1,2}\/\d{1,2}(\/\d{2,4})?/g, " ");    // datas
-    for (const m of limpa.matchAll(/(?:R\$\s*)?(\d{1,5}(?:[.,]\d{1,2})?)/g)) {
-      const n = parseFloat(m[1].replace(",", "."));
-      if (n >= 10 && n < 20000) { pago += n; if (FELIPE_RE.test(semCliente)) felipe += n; }
+    // cada trecho ("100 no dinheiro + 60 no pix") conta para quem recebeu: Felipe se citado; dinheiro fica com o Wagner
+    const soDinheiro = DINHEIRO_RE.test(l) && !OUTRA_FORMA_RE.test(l);
+    for (const trecho of limpa.split(/\+|·|;|\s+e\s+(?=r\$|\d)/i)) {
+      const dinheiro = soDinheiro || DINHEIRO_RE.test(trecho);
+      for (const m of trecho.matchAll(/(?:R\$\s*)?(\d{1,5}(?:[.,]\d{1,2})?)/g)) {
+        const n = parseFloat(m[1].replace(",", "."));
+        if (!(n >= 10 && n < 20000)) continue;
+        pago += n;
+        if (FELIPE_RE.test(semCliente)) felipe += n; else if (dinheiro) wagner += n;
+      }
     }
     if (/pix|qr ?code/i.test(l)) formas.add("Pix");
     if (/cr[eé]dito|cart[aã]o|\blink\b/i.test(l)) formas.add("Cartão");
@@ -372,14 +392,18 @@ export function lerPagamentos(desc) {
   }
   const fx = (desc || "").match(/\[fechamento[^\]]*\]/i);
   if (fx) {
-    if (/n[aã]o veio/i.test(fx[0])) return { pago, felipe, formas: [...formas].join(" + "), notas: notas.join(" · "), naoVeio: true };
-    const fel = fx[0].match(/recebeu:\s*Felipe R\$\s*([\d.]+(?:,\d{1,2})?)/i);
-    const felFx = fel ? parseFloat(fel[1].replace(/\./g, "").replace(",", ".")) : /recebeu:/i.test(fx[0]) ? 0 : felipe;
+    if (/n[aã]o veio/i.test(fx[0])) return { pago, felipe, wagner, formas: [...formas].join(" + "), notas: notas.join(" · "), naoVeio: true };
+    const num = (s) => parseFloat(s.replace(/\./g, "").replace(",", "."));
+    const fel = fx[0].match(/recebeu:[^\]]*Felipe R\$\s*([\d.]+(?:,\d{1,2})?)/i);
+    const felFx = fel ? num(fel[1]) : /recebeu:/i.test(fx[0]) ? 0 : felipe;
     const tot = fx[0].match(/total R\$\s*([\d.]+(?:,\d{1,2})?)/i);
     const forma = (fx[0].match(/·\s*(Pix|Cartão|Débito|Dinheiro|Misto)/i) || [])[1] || "";
-    if (tot) return { pago: parseFloat(tot[1].replace(/\./g, "").replace(",", ".")), felipe: felFx, formas: forma, notas: notas.join(" · "), totalFechado: true };
+    // a agenda diz "dinheiro"; a planilha conta esse dinheiro como do Wagner
+    const din = fx[0].match(/dinheiro R\$\s*([\d.]+(?:,\d{1,2})?)/i);
+    const wagFx = din ? num(din[1]) : /^dinheiro$/i.test(forma) && tot ? num(tot[1]) : /^misto$/i.test(forma) ? wagner : 0;
+    if (tot) return { pago: num(tot[1]), felipe: felFx, wagner: wagFx, formas: forma, notas: notas.join(" · "), totalFechado: true };
   }
-  return { pago, felipe, formas: [...formas].join(" + "), notas: notas.join(" · ") };
+  return { pago, felipe, wagner, formas: [...formas].join(" + "), notas: notas.join(" · ") };
 }
 
 // Reservas até esta data (inclusive) são histórico: o usuário revisou e deu como certas em 04/12/2026.
@@ -388,7 +412,7 @@ const HISTORICO_ATE = "2026-12-03";
 const ehHistorico = (ev) => new Date(ev.start?.dateTime || ev.start?.date).toLocaleDateString("en-CA", { timeZone: TZ }) <= HISTORICO_ATE;
 
 const CAB_RES = ["Data", "Dia", "Início", "Fim", "Horas", "Unidade", "Estúdio", "Cliente", "Telefone", "Situação",
-  "Sinal (1/3 da tabela)", "Valor final (tabela)", "Pago (anotado)", "Como pagou", "Felipe recebeu", "Falta pagar", "Anotações de pagamento", "Pedido (*)"];
+  "Sinal (1/3 da tabela)", "Valor final (tabela)", "Pago (anotado)", "Como pagou", "Felipe recebeu", "Falta pagar", "Anotações de pagamento", "Pedido (*)", "Wagner (dinheiro)"];
 const CAB_MES = ["Mês", "Reservas", "Horas", "Valor final (tabela)", "Pago (anotado)", "Falta pagar", "Pix", "Cartão", "Débito", "Dinheiro", "Não anotado", "Canceladas", "Canceladas que tinham pago", "Valor pago das canceladas"];
 
 export async function atualizarReservas() {
@@ -398,7 +422,7 @@ export async function atualizarReservas() {
   const pm = mes === 1 ? [ano - 1, 12] : [ano, mes - 1];
   const ini = new Date(`${pm[0]}-${String(pm[1]).padStart(2, "0")}-01T00:00:00-03:00`); // 1º dia do mês passado, hora de SP
   const fim = new Date(agora.getTime() + 90 * 86400000);
-  const linhas = [], meses = {}, semanas = {};
+  const linhas = [], meses = {}, semanas = {}, semanasWag = {};
   for (const [idx, calId] of calIds.entries()) {
     const itens = await listarTudo({ calendarId: calId, timeMin: ini.toISOString(), timeMax: fim.toISOString(), singleEvents: true, orderBy: "startTime" });
     for (const ev of itens) {
@@ -423,12 +447,13 @@ export async function atualizarReservas() {
       linhas.push([
         i.toLocaleDateString("pt-BR", { timeZone: TZ }), i.toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "short" }),
         hm(i), hm(f), horas, unidade, estudio(titulo), nomeCliente(desc), tel, situacao,
-        v.sinal ?? "", v.total ?? "", p.pago || "", p.formas, p.felipe || "", falta, p.notas, pedido,
+        v.sinal ?? "", v.total ?? "", p.pago || "", p.formas, p.felipe || "", falta, p.notas, pedido, p.wagner || "",
       ]);
-      if (p.felipe) {
+      for (const [campo, mapa] of [["felipe", semanas], ["wagner", semanasWag]]) {
+        if (!p[campo]) continue;
         const s = semanaDe(i);
-        const w = (semanas[s.chave] = semanas[s.chave] || { rot: s.rotulo, n: 0, v: 0, itens: [] });
-        w.n++; w.v += p.felipe; w.itens.push(`${i.toLocaleDateString("pt-BR", { timeZone: TZ, day: "2-digit", month: "2-digit" })} ${nomeCliente(desc)} ${brl(p.felipe)}${cancelada ? " (cancelada)" : ""}`);
+        const w = (mapa[s.chave] = mapa[s.chave] || { rot: s.rotulo, n: 0, v: 0, itens: [] });
+        w.n++; w.v += p[campo]; w.itens.push(`${i.toLocaleDateString("pt-BR", { timeZone: TZ, day: "2-digit", month: "2-digit" })} ${nomeCliente(desc)} ${brl(p[campo])}${cancelada ? " (cancelada)" : ""}`);
       }
       const mes = i.toLocaleDateString("pt-BR", { timeZone: TZ, month: "2-digit", year: "numeric" });
       const m = (meses[mes] = meses[mes] || { r: 0, h: 0, total: 0, pago: 0, falta: 0, Pix: 0, "Cartão": 0, "Débito": 0, Dinheiro: 0, na: 0, canc: 0, cancPago: 0, cancValor: 0, ord: i.getFullYear() * 100 + i.getMonth() });
@@ -448,6 +473,15 @@ export async function atualizarReservas() {
   await escrever(ABA_RES, CAB_RES, linhas);
   await escrever(ABA_FEL, ["Semana (seg–dom)", "Reservas", "Felipe recebeu", "Detalhe"],
     Object.keys(semanas).sort().map((k) => [semanas[k].rot, semanas[k].n, semanas[k].v, semanas[k].itens.join(" · ")]));
+  try { // a aba do Wagner pode ainda não existir: cria na primeira vez
+    await escrever(ABA_WAG, ["Semana (seg–dom)", "Reservas", "Wagner pegou (dinheiro)", "Detalhe"],
+      Object.keys(semanasWag).sort().map((k) => [semanasWag[k].rot, semanasWag[k].n, semanasWag[k].v, semanasWag[k].itens.join(" · ")]));
+  } catch (e) {
+    if (!/Unable to parse range/i.test(e.message)) throw e;
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: SHEET_ID, requestBody: { requests: [{ addSheet: { properties: { title: ABA_WAG } } }] } });
+    await escrever(ABA_WAG, ["Semana (seg–dom)", "Reservas", "Wagner pegou (dinheiro)", "Detalhe"],
+      Object.keys(semanasWag).sort().map((k) => [semanasWag[k].rot, semanasWag[k].n, semanasWag[k].v, semanasWag[k].itens.join(" · ")]));
+  }
   await escrever(ABA_MES, CAB_MES, [...resumo, [], [`Atualizado em ${dataHora().data} ${dataHora().hora}. Valor final e sinal pela tabela do robô (não sabe o nº de pessoas). "Pago" = soma do que está anotado na descrição.`]]);
   console.log(`Registro: ${linhas.length} reservas na planilha.`);
 }
@@ -496,20 +530,20 @@ export async function iniciarFechamento(chatId, diasAtras = 1) {
   if (!todas.length) return enviar(chatId, `🧾 Fechamento de ${dia}: nenhuma reserva.`, true);
   const h = (d) => d.toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" }).replace(":00", "h");
   const fila = [];
-  let tab = 0, pago = 0, fel = 0;
+  let tab = 0, pago = 0, fel = 0, wag = 0;
   const linhas = todas.map(({ calId, ev }) => {
     const r = revisarReserva(ev, calId);
     if (!r.ok && !/\[fechamento/i.test(ev.description || "")) fila.push({ calId, ev });
-    tab += r.v.total || 0; pago += r.p.pago || 0; fel += r.p.felipe || 0;
+    tab += r.v.total || 0; pago += r.p.pago || 0; fel += r.p.felipe || 0; wag += r.p.wagner || 0;
     const uni = calId === calIds[1] ? "BV" : "Acl";
     let l = `${r.ok ? "✅" : "⚠️"} ${h(new Date(ev.start.dateTime))}–${h(new Date(ev.end.dateTime))} · ${uni} ${estudio(ev.summary)} · ${nomeCliente(ev.description)}`;
     if (r.p.naoVeio) return l + "\n     não veio";
-    l += `\n     tabela ${r.v.total ? brl(r.v.total) : "?"} · pago ${r.p.pago ? brl(r.p.pago) : "—"}${r.p.formas ? ` (${r.p.formas.replace(/não anotado \+ |\+ não anotado/g, "").trim() || "?"})` : ""}${r.p.felipe ? ` · Felipe ${brl(r.p.felipe)}` : ""}`;
+    l += `\n     tabela ${r.v.total ? brl(r.v.total) : "?"} · pago ${r.p.pago ? brl(r.p.pago) : "—"}${r.p.formas ? ` (${r.p.formas.replace(/não anotado \+ |\+ não anotado/g, "").trim() || "?"})` : ""}${r.p.felipe ? ` · Felipe ${brl(r.p.felipe)}` : ""}${r.p.wagner ? ` · Wagner ${brl(r.p.wagner)}` : ""}`;
     if (r.avisos.length) l += `\n     👉 ${r.avisos.join(", ")}`;
     return l;
   });
   const n = linhas.filter((l) => l.startsWith("⚠️")).length;
-  const texto = `🧾 Fechamento de ${dia}\n${todas.length} reserva(s) · tabela ${brl(tab)} · pago ${brl(pago)}${fel ? ` · Felipe ${brl(fel)}` : ""}\n` +
+  const texto = `🧾 Fechamento de ${dia}\n${todas.length} reserva(s) · tabela ${brl(tab)} · pago ${brl(pago)}${fel ? ` · Felipe ${brl(fel)}` : ""}${wag ? ` · Wagner ${brl(wag)}` : ""}\n` +
     `${n ? `⚠️ ${n} para revisar` : "✅ tudo certo"}\n\n${linhas.join("\n\n")}` +
     (n ? "\n\nCorrija direto na agenda ou toque no botão para eu perguntar só os ⚠️." : "");
   fech.set(String(chatId), { fila, i: 0, dados: {}, dia, total: 0, feitos: 0, parado: true });
@@ -555,11 +589,19 @@ async function perguntar(chatId) {
     return tg("sendMessage", { chat_id: chatId, text: `Qual foi o valor TOTAL pago (sinal + restante)? Digite o valor${v.total ? " ou toque no da tabela" : ""}.`,
       reply_markup: v.total ? { inline_keyboard: [[{ text: `${brl(v.total)} (tabela)`, callback_data: `fx:t:${v.total}` }]] } : undefined });
   }
+  // dinheiro fica sempre com o Wagner: tudo, se foi só dinheiro; no Misto, pergunta quanto foi em dinheiro
+  if (d.wagner == null) {
+    if (d.forma === "Dinheiro") d.wagner = d.total;
+    else if (d.forma === "Misto") { d.esperando = "wagner"; return enviar(chatId, `Quanto foi em DINHEIRO? (fica com o Wagner; do total de ${brl(d.total)}, digite 0 se nada)`, true); }
+    else d.wagner = 0;
+  }
+  const resto = d.total - d.wagner;
   if (d.receb == null) {
-    return tg("sendMessage", { chat_id: chatId, text: `Quem recebeu os ${brl(d.total)}?`, reply_markup: { inline_keyboard: [[
+    if (resto <= 0) d.receb = "empresa";
+    else return tg("sendMessage", { chat_id: chatId, text: `Quem recebeu os ${brl(resto)}${d.wagner ? " que não foram em dinheiro" : ""}?`, reply_markup: { inline_keyboard: [[
       { text: "Empresa", callback_data: "fx:r:empresa" }, { text: "Felipe", callback_data: "fx:r:felipe" }, { text: "Parte com o Felipe", callback_data: "fx:r:parte" }]] } });
   }
-  if (d.receb === "parte" && d.felipe == null) { d.esperando = "felipe"; return enviar(chatId, `Quanto ficou com o Felipe? (do total de ${brl(d.total)})`, true); }
+  if (d.receb === "parte" && d.felipe == null) { d.esperando = "felipe"; return enviar(chatId, `Quanto ficou com o Felipe? (de ${brl(resto)})`, true); }
   if (!d.nomeOk && nomeCliente(desc).startsWith("(sem nome")) { d.esperando = "nome"; return enviar(chatId, "Falta o NOME do cliente. Digite o nome (ou mande - para pular).", true); }
   if (!d.telOk && !temTelefone(desc + " " + (ev.summary || ""))) { d.esperando = "tel"; return enviar(chatId, "Falta o TELEFONE do cliente. Digite o número (ou mande - para pular).", true); }
   await gravarFechamento(chatId, f);
@@ -571,8 +613,11 @@ async function gravarFechamento(chatId, f) {
   const hoje = new Date().toLocaleDateString("pt-BR", { timeZone: TZ, day: "2-digit", month: "2-digit" });
   let linhas = (ev.description || "").split("\n");
   if (d.nome || d.tel) linhas[0] = [d.nome || linhas[0], d.tel].filter(Boolean).join(" ").trim();
-  const receb = d.receb === "felipe" ? `Felipe ${brl(d.total)}` : d.receb === "parte" ? `Felipe ${brl(d.felipe)} + empresa ${brl(d.total - d.felipe)}` : "empresa";
-  const marca = d.naoVeio ? `[fechamento ${hoje}: não veio · por ${quem}]` : `[fechamento ${hoje}: total ${brl(d.total)} · ${d.forma} · recebeu: ${receb} · por ${quem}]`;
+  // na agenda fica "dinheiro R$ X" (quem é o Wagner só aparece na planilha e no aviso de segunda)
+  const wag = d.wagner || 0, resto = d.total - wag;
+  const din = d.forma === "Misto" && wag ? ` · dinheiro ${brl(wag)}` : "";
+  const receb = resto <= 0 ? "" : d.receb === "felipe" ? `Felipe ${brl(resto)}` : d.receb === "parte" ? `Felipe ${brl(d.felipe)} + empresa ${brl(resto - d.felipe)}` : wag ? `empresa ${brl(resto)}` : "empresa";
+  const marca = d.naoVeio ? `[fechamento ${hoje}: não veio · por ${quem}]` : `[fechamento ${hoje}: total ${brl(d.total)} · ${d.forma}${din}${receb ? ` · recebeu: ${receb}` : ""} · por ${quem}]`;
   linhas.push(marca);
   try {
     await cal.events.patch({ calendarId: calId, eventId: ev.id, requestBody: { description: linhas.join("\n") } });
@@ -607,9 +652,14 @@ export async function textoFechamento(chatId, texto) {
     const n = parseFloat(t.replace(/[^\d,.]/g, "").replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
     if (!(n >= 0)) { await enviar(chatId, "Não entendi o valor. Digite só o número, por exemplo 180 ou 180,50.", true); return true; }
     d.total = n;
+  } else if (d.esperando === "wagner") {
+    const n = parseFloat(t.replace(/[^\d,.]/g, "").replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
+    if (!(n >= 0) || n > d.total) { await enviar(chatId, `Digite só o valor pago em dinheiro (até ${brl(d.total)}; 0 se nada).`, true); return true; }
+    d.wagner = n;
   } else if (d.esperando === "felipe") {
     const n = parseFloat(t.replace(/[^\d,.]/g, "").replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
-    if (!(n >= 0) || n > d.total) { await enviar(chatId, `Digite só o valor que ficou com o Felipe (até ${brl(d.total)}).`, true); return true; }
+    const max = d.total - (d.wagner || 0);
+    if (!(n >= 0) || n > max) { await enviar(chatId, `Digite só o valor que ficou com o Felipe (até ${brl(max)}).`, true); return true; }
     d.felipe = n;
   } else if (d.esperando === "nome") { d.nomeOk = true; if (t !== "-") d.nome = t; }
   else if (d.esperando === "tel") { d.telOk = true; if (t !== "-") d.tel = t.replace(/[^\d+]/g, ""); }
@@ -646,6 +696,8 @@ export async function iniciarRegistro(opcoes) {
   cron.schedule("15 * * * *", reservas, { timezone: TZ }); // a cada hora
   cron.schedule("30 9 * * *", () => iniciarFechamento(adminChat).catch((e) => console.error("Registro (fechamento):", e.message)), { timezone: TZ });
   cron.schedule("0 21 * * 0", () => felipeDaSemana(adminChat).catch((e) => console.error("Registro (felipe):", e.message)), { timezone: TZ });
+  // toda segunda 9h: dinheiro que ficou com o Wagner na semana passada (seg–dom), para descontar no pagamento dele
+  cron.schedule("0 9 * * 1", () => wagnerDaSemana(adminChat, 1).catch((e) => console.error("Registro (wagner):", e.message)), { timezone: TZ });
   cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
   // resumo das 22h desligado a pedido (03/12): o registro continua na planilha e no comando !registro
   console.log("📒 Registro da agenda ligado.");

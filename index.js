@@ -2,7 +2,7 @@ import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
 import cron from "node-cron";
-import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias, atualizarReservas, iniciarFechamento, botaoFechamento, textoFechamento, felipeDaSemana, lerPagamentos } from "./registro.js";
+import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias, atualizarReservas, iniciarFechamento, botaoFechamento, textoFechamento, felipeDaSemana, wagnerDaSemana, lerPagamentos } from "./registro.js";
 
 const app = express();
 app.use("/pedido", express.json({ limit: "2kb" })); // pedido do site: corpo pequeno
@@ -2003,6 +2003,10 @@ app.post("/webhook", async (req, res) => {
     if (String(chatId) === String(ADMIN_CHAT_ID) && !textoMensagem.startsWith('!') && await textoFechamento(chatId, message.text)) return;
     if (textoMensagem.startsWith('!felipe') && String(chatId) === String(ADMIN_CHAT_ID)) {
       await felipeDaSemana(chatId, /passada/.test(textoMensagem) ? 1 : 0);
+      return;
+    }
+    if (textoMensagem.startsWith('!wagner') && String(chatId) === String(ADMIN_CHAT_ID)) {
+      await wagnerDaSemana(chatId, /passada/.test(textoMensagem) ? 1 : 0);
       return;
     }
     if (textoMensagem.startsWith('!fechamento') && String(chatId) === String(ADMIN_CHAT_ID)) {
