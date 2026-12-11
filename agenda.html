@@ -256,7 +256,9 @@ html,body{max-width:100%;overflow-x:hidden}
 
   /* ---------- estado ---------- */
   var MAXD = addDays(HOJE, 60);
-  var st = { view: 'geral', wk: 0, mo: 0, unit: 'aclimacao', day: HOJE, sel: null, dur: 120 };
+  var st = { view: 'dia', wk: 0, mo: 0, unit: 'aclimacao', day: HOJE, sel: null, dur: 120 };
+  // abre direto no dia; depois das 19h (sem tempo para o mínimo de 2h) abre no dia seguinte
+  if (agoraMin() > HF * 60 - 120) st.day = addDays(HOJE, 1);
   // regras: de meia em meia hora, até 8h; 30 min de intervalo entre aluguéis
   // mínimo: 2h de segunda a sexta; sábado, domingo e feriado: 3h na Aclimação e 4h na Bela Vista
   var MAXM = 480, PASSO = 30, INTERVALO = 30;
@@ -456,7 +458,7 @@ html,body{max-width:100%;overflow-x:hidden}
     }
     var U = UN[st.unit], k = st.day, hrs = HF - HI;
     var h = '';
-    h += '<div class="top"><h1>Agenda de horários</h1><p>Veja a semana de todos os estúdios, toque no que você quer e escolha o horário.</p></div>';
+    h += '<div class="top"><h1>Agenda de horários</h1><p>Escolha a unidade e o dia, toque num horário livre e envie o pedido.</p></div>';
     h += '<div class="ctrl"><div class="seg" role="group" aria-label="Visão"><button type="button" data-act="view" data-v="mes" aria-pressed="' + (st.view === 'mes') + '">Mês</button><button type="button" data-act="view" data-v="geral" aria-pressed="' + (st.view === 'geral') + '">Semana</button><button type="button" data-act="view" data-v="dia" aria-pressed="' + (st.view === 'dia') + '">Dia</button></div><div class="legend"><span><i class="sw l"></i>Livre</span><span><i class="sw c"></i>Ocupado (cor de cada estúdio)</span><span><i class="sw f"></i>Fechado</span><span><i class="sw s"></i>Sua escolha</span></div></div>';
     if (st.view === 'mes') { h += mes(); h += '<div class="bar"><span class="hint">Toque em um dia para ver os horários livres de cada estúdio.</span></div><p class="foot">Reservas com até 2 meses de antecedência. Horários das 9h às 21h, mínimo de 2h (sábado, domingo e feriado: 3h na Aclimação e 4h na Bela Vista), de meia em meia hora.</p>'; app.innerHTML = h; return; }
     if (st.view === 'geral') { h += semana(); h += '<div class="bar"><span class="hint">Toque em um estúdio, em qualquer dia, para ver os horários de perto.</span></div><p class="foot">Horários das 9h às 21h, mínimo de 2h (sábado, domingo e feriado: 3h na Aclimação e 4h na Bela Vista), de meia em meia hora. A reserva é confirmada pela nossa equipe no WhatsApp.</p>'; app.innerHTML = h; return; }
