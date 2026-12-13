@@ -361,15 +361,18 @@ export const wagnerDaSemana = (destino, semanasAtras = 0) => recebidoNaSemana(de
 // ---------- 5. reservas e pagamentos (aba refeita a cada hora) ----------
 // lê o que a equipe anota na descrição: "R$50 pago", "50,00 pago", "R$70 pix", "50 crédito mais 50 pix",
 // "[pago R$50 - 24/11/2026]", "antecipado 50 pago". Soma os valores e junta as formas de pagamento.
+// "devendo" / "em aberto" é o que o cliente ainda deve (não entra no pago): "R$70 pago +170 devendo", "R$850 em aberto"
+const DEVE_RE = /devendo|em aberto/i;
 export function lerPagamentos(desc) {
   const notas = [], formas = new Set();
-  let pago = 0, felipe = 0, wagner = 0;
+  let pago = 0, felipe = 0, wagner = 0, devendo = 0;
   const cliente = nomeCliente(desc);
   for (let [idx, l] of (desc || "").split("\n").entries()) {
     l = l.trim();
     const semCliente = idx === 0 ? l.replace(cliente, " ") : l; // cliente chamado Felipe não conta
     if (!l || /^\[cobrado|^\[cancelado/i.test(l)) continue;
-    if (!/pago|pix|qr ?code|cr[eé]dito|cart[aã]o|d[eé]bito|dinheiro|esp[eé]cie|antecipado|\blink\b/i.test(l)) continue;
+    const temPagamento = /pago|pix|qr ?code|cr[eé]dito|cart[aã]o|d[eé]bito|dinheiro|esp[eé]cie|antecipado|\blink\b/i.test(l);
+    if (!temPagamento && !DEVE_RE.test(l)) continue;
     notas.push(l);
     const limpa = l.replace(/\+?\d[\d\s().-]{7,}\d/g, " ")            // telefones
                    .replace(/\d{1,2}\/\d{1,2}(\/\d{2,4})?/g, " ");    // datas
@@ -377,13 +380,16 @@ export function lerPagamentos(desc) {
     const soDinheiro = DINHEIRO_RE.test(l) && !OUTRA_FORMA_RE.test(l);
     for (const trecho of limpa.split(/\+|·|;|\s+e\s+(?=r\$|\d)/i)) {
       const dinheiro = soDinheiro || DINHEIRO_RE.test(trecho);
+      const deve = DEVE_RE.test(trecho);
       for (const m of trecho.matchAll(/(?:R\$\s*)?(\d{1,5}(?:[.,]\d{1,2})?)/g)) {
         const n = parseFloat(m[1].replace(",", "."));
         if (!(n >= 10 && n < 20000)) continue;
+        if (deve) { devendo += n; continue; }
         pago += n;
         if (FELIPE_RE.test(semCliente)) felipe += n; else if (dinheiro) wagner += n;
       }
     }
+    if (!temPagamento) continue; // linha só de dívida: não diz forma de pagamento
     if (/pix|qr ?code/i.test(l)) formas.add("Pix");
     if (/cr[eé]dito|cart[aã]o|\blink\b/i.test(l)) formas.add("Cartão");
     if (/d[eé]bito/i.test(l)) formas.add("Débito");
@@ -392,7 +398,7 @@ export function lerPagamentos(desc) {
   }
   const fx = (desc || "").match(/\[fechamento[^\]]*\]/i);
   if (fx) {
-    if (/n[aã]o veio/i.test(fx[0])) return { pago, felipe, wagner, formas: [...formas].join(" + "), notas: notas.join(" · "), naoVeio: true };
+    if (/n[aã]o veio/i.test(fx[0])) return { pago, felipe, wagner, devendo, formas: [...formas].join(" + "), notas: notas.join(" · "), naoVeio: true };
     const num = (s) => parseFloat(s.replace(/\./g, "").replace(",", "."));
     const fel = fx[0].match(/recebeu:[^\]]*Felipe R\$\s*([\d.]+(?:,\d{1,2})?)/i);
     const felFx = fel ? num(fel[1]) : /recebeu:/i.test(fx[0]) ? 0 : felipe;
@@ -401,9 +407,9 @@ export function lerPagamentos(desc) {
     // a agenda diz "dinheiro"; a planilha conta esse dinheiro como do Wagner
     const din = fx[0].match(/dinheiro R\$\s*([\d.]+(?:,\d{1,2})?)/i);
     const wagFx = din ? num(din[1]) : /^dinheiro$/i.test(forma) && tot ? num(tot[1]) : /^misto$/i.test(forma) ? wagner : 0;
-    if (tot) return { pago: num(tot[1]), felipe: felFx, wagner: wagFx, formas: forma, notas: notas.join(" · "), totalFechado: true };
+    if (tot) return { pago: num(tot[1]), felipe: felFx, wagner: wagFx, devendo, formas: forma, notas: notas.join(" · "), totalFechado: true };
   }
-  return { pago, felipe, wagner, formas: [...formas].join(" + "), notas: notas.join(" · ") };
+  return { pago, felipe, wagner, devendo, formas: [...formas].join(" + "), notas: notas.join(" · ") };
 }
 
 // Reservas até esta data (inclusive) são histórico: o usuário revisou e deu como certas em 04/12/2026.
@@ -439,7 +445,8 @@ export async function atualizarReservas() {
       const v = { ...(valorTabela(ev, calTabela) || {}) };
       const p = pp;
       if (p.totalFechado) v.total = p.pago; // valor real informado no fechamento
-      const falta = v.total != null && !cancelada && !hist ? Math.max(0, v.total - p.pago) : "";
+      // o que está anotado como "devendo"/"em aberto" vale mais que a conta pela tabela
+      const falta = cancelada || hist ? "" : p.devendo ? p.devendo : v.total != null ? Math.max(0, v.total - p.pago) : "";
       const pedido = (titulo + desc).includes("*")
         ? desc.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l)).join(" · ") || "(ver WhatsApp)" : "";
       const tel = ((desc + " " + titulo).match(/(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/) || [""])[0].replace(/\D/g, "");
@@ -502,9 +509,10 @@ function revisarReserva(ev, calId) {
   const avisos = [];
   if (p.naoVeio || ehHistorico(ev)) return { p, v, avisos, ok: true };
   if (/pr[eé](\W|$)/i.test(titulo)) avisos.push("ainda está como pré");
+  if (p.devendo) avisos.push(`devendo ${brl(p.devendo)}`);
   if (!p.pago) avisos.push("sem pagamento anotado");
   else {
-    if (!p.totalFechado && v.total && p.pago < v.total) avisos.push(`falta ${brl(v.total - p.pago)} pela tabela`);
+    if (!p.totalFechado && !p.devendo && v.total && p.pago < v.total) avisos.push(`falta ${brl(v.total - p.pago)} pela tabela`);
     const fs = (p.formas || "").split(" + ").filter((x) => x && x !== "não anotado");
     if (!fs.length) avisos.push("sem forma de pagamento");
   }
