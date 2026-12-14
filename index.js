@@ -2,7 +2,7 @@ import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
 import cron from "node-cron";
-import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias, atualizarReservas, iniciarFechamento, botaoFechamento, textoFechamento, felipeDaSemana, wagnerDaSemana, lerPagamentos } from "./registro.js";
+import { contexto, instrumentar, iniciarRegistro, resumoDoDia, listaProximosDias, atualizarReservas, iniciarFechamento, botaoFechamento, textoFechamento, felipeDaSemana, wagnerDaSemana, lerPagamentos, perguntarDiasFelipe, botaoDiasFelipe, textoDiasFelipe } from "./registro.js";
 
 const app = express();
 app.use("/pedido", express.json({ limit: "2kb" })); // pedido do site: corpo pequeno
@@ -1987,6 +1987,7 @@ app.post("/webhook", async (req, res) => {
     // toque nos botões (aviso de pedido do site; confirmação do !agendar)
     if (req.body.callback_query) {
       if (String(req.body.callback_query.data || "").startsWith("fx:")) await botaoFechamento(req.body.callback_query);
+      else if (String(req.body.callback_query.data || "").startsWith("fd:")) await botaoDiasFelipe(req.body.callback_query);
       else if (String(req.body.callback_query.data || "").startsWith("ag:")) await tratarBotaoAgendamento(req.body.callback_query);
       else if (String(req.body.callback_query.data || "").startsWith("pg:")) await tratarBotaoPago(req.body.callback_query);
       else await tratarBotaoPedido(req.body.callback_query);
@@ -2000,7 +2001,13 @@ app.post("/webhook", async (req, res) => {
     const textoMensagem = message.text.trim().toLowerCase();
 
     // fechamento do dia: respostas digitadas (valor, nome, telefone) e o comando
+    if (String(chatId) === String(ADMIN_CHAT_ID) && !textoMensagem.startsWith('!') && await textoDiasFelipe(chatId, message.text)) return;
     if (String(chatId) === String(ADMIN_CHAT_ID) && !textoMensagem.startsWith('!') && await textoFechamento(chatId, message.text)) return;
+    // diárias do Felipe: !diarias (semana passada) ou !diarias atual
+    if (textoMensagem.startsWith('!diarias') && String(chatId) === String(ADMIN_CHAT_ID)) {
+      await perguntarDiasFelipe(chatId, /atual|esta/.test(textoMensagem) ? 0 : 1);
+      return;
+    }
     if (textoMensagem.startsWith('!felipe') && String(chatId) === String(ADMIN_CHAT_ID)) {
       await felipeDaSemana(chatId, /passada/.test(textoMensagem) ? 1 : 0);
       return;

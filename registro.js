@@ -358,6 +358,169 @@ export const wagnerDaSemana = (destino, semanasAtras = 0) => recebidoNaSemana(de
   "💵 Wagner pegou em dinheiro na semana", "nenhum pagamento em dinheiro anotado",
   `👉 Descontar esse valor no pagamento do Wagner.\n(conta todo pagamento anotado como dinheiro: no fechamento ou com "dinheiro" na anotação do pagamento)`);
 
+// ---------- 4b. diárias e saldo do Felipe (14/12/2026) ----------
+// Aba "Felipe diárias": uma linha por semana (o robô grava pela pergunta de segunda; dá para editar à mão).
+// Saldo = saldo anterior + diárias + despesas − PIX que ele recebeu dos clientes − PIX do Dionizio.
+// Positivo: o Felipe tem a receber. Negativo: ficou com dinheiro a mais (desconta na semana seguinte).
+const ABA_FELD = "Felipe diárias";
+const CAB_FELD = ["Semana (segunda)", "Dias trabalhados", "Diárias", "Despesas", "PIX do Dionizio", "PIX de clientes (guardado)", "Saldo final informado", "Observação"];
+const DIAS = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"];
+const valorDia = (i) => (i >= 5 ? 160 : 110); // sábado e domingo R$ 160; dia de semana R$ 110
+const numPlan = (s) => {
+  const t = String(s ?? "").replace(/[^\d,.-]/g, "");
+  if (!t) return null;
+  const n = parseFloat(/,/.test(t) ? t.replace(/\./g, "").replace(",", ".") : t);
+  return Number.isFinite(n) ? n : null;
+};
+const chaveDeData = (s) => { // "14/12/2026" ou "14/12" → "2026-12-14" (segunda da semana)
+  const m = String(s || "").match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/);
+  if (!m) return null;
+  const ano = m[3] ? (m[3].length === 2 ? 2000 + +m[3] : +m[3]) : new Date().getFullYear();
+  return semanaDe(new Date(`${ano}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}T12:00:00-03:00`)).chave;
+};
+let ultimoFelipe = {}; // chave → linha calculada (para a mensagem de segunda)
+
+async function lerDiariasFelipe() {
+  let vals;
+  try {
+    vals = (await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: `'${ABA_FELD}'!A:H` })).data.values || [];
+  } catch (e) {
+    if (!/Unable to parse range/i.test(e.message)) throw e;
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: SHEET_ID, requestBody: { requests: [{ addSheet: { properties: { title: ABA_FELD } } }] } });
+    // ponto de partida: relatórios do Felipe aceitos como corretos pelo Dionizio em 14/12/2026
+    const inicio = [CAB_FELD,
+      ["16/11/2026", "", "", "", "", 480, 73, "saldo final do relatório do Felipe: R$ 73 a receber"],
+      ["23/11/2026", "seg, ter, qua, qui, sex, sáb, dom", 870, 30, 300, 550, "", "café 24/11 · PIX Dionizio 27/11"],
+      ["30/11/2026", "seg, ter, qua, qui, sex", 550, 56, 0, 940, "", "cafés 30/11 e 04/12"],
+      ["07/12/2026", "seg, ter (especial), qua, qui", 490, 29, 0, 587, "", "terça 08/12 especial R$ 160 · sexta 11/12 não trabalhou · café 09/12"],
+      ["14/12/2026", "seg, ter, qua, qui, sex", 550, 0, 0, "", "", "previsto seg a sex (Dionizio, 14/12)"]];
+    await sheets.spreadsheets.values.update({ spreadsheetId: SHEET_ID, range: `'${ABA_FELD}'!A1`, valueInputOption: "RAW", requestBody: { values: inicio } });
+    vals = inicio;
+  }
+  const mapa = {};
+  vals.slice(1).forEach((r, k) => {
+    const chave = chaveDeData(r[0]);
+    if (!chave) return;
+    mapa[chave] = { linha: k + 2, dias: r[1] || "", diarias: numPlan(r[2]), despesas: numPlan(r[3]), pixDion: numPlan(r[4]),
+      clientesGuardado: numPlan(r[5]), saldoInformado: numPlan(r[6]), obs: r[7] || "" };
+  });
+  return mapa;
+}
+
+async function gravarDiariaFelipe(chave, campos) {
+  const mapa = await lerDiariasFelipe();
+  const atual = mapa[chave] || {};
+  const [a, m, d] = chave.split("-");
+  const linha = [`${d}/${m}/${a}`, campos.dias ?? atual.dias ?? "", campos.diarias ?? atual.diarias ?? "", campos.despesas ?? atual.despesas ?? "",
+    campos.pixDion ?? atual.pixDion ?? "", atual.clientesGuardado ?? "", atual.saldoInformado ?? "", campos.obs ?? atual.obs ?? ""];
+  if (atual.linha) await sheets.spreadsheets.values.update({ spreadsheetId: SHEET_ID, range: `'${ABA_FELD}'!A${atual.linha}`, valueInputOption: "RAW", requestBody: { values: [linha] } });
+  else await sheets.spreadsheets.values.append({ spreadsheetId: SHEET_ID, range: `'${ABA_FELD}'!A:H`, valueInputOption: "RAW", insertDataOption: "INSERT_ROWS", requestBody: { values: [linha] } });
+}
+
+// monta a aba "Felipe por semana" com o saldo encadeado semana a semana
+async function saldoFelipe(semanas, iniChave) {
+  const diarias = await lerDiariasFelipe();
+  const chaves = [...new Set([...Object.keys(semanas), ...Object.keys(diarias)])].sort();
+  const linhas = [], guardar = [];
+  let saldo = null;
+  ultimoFelipe = {};
+  for (const k of chaves) {
+    const s = semanas[k], d = diarias[k] || {};
+    const rot = s?.rot || semanaDe(new Date(`${k}T12:00:00-03:00`)).rotulo;
+    const aoVivo = k >= iniChave; // semana dentro do período que o robô lê da agenda
+    const clientes = aoVivo ? (s?.v || 0) : (d.clientesGuardado ?? s?.v ?? 0);
+    if (aoVivo && d.linha && d.clientesGuardado !== clientes) guardar.push({ range: `'${ABA_FELD}'!F${d.linha}`, values: [[clientes]] });
+    const anterior = saldo;
+    let final = null;
+    if (d.saldoInformado != null) final = d.saldoInformado;
+    else if (saldo != null || d.linha) final = (saldo || 0) + (d.diarias || 0) + (d.despesas || 0) - clientes - (d.pixDion || 0);
+    if (final != null) saldo = final;
+    const situacao = final == null ? "" : final > 0 ? `a receber ${brl(final)}` : final < 0 ? `recebeu a mais ${brl(-final)} (desconta na semana seguinte)` : "quitado";
+    const r = { rot, n: s?.n || 0, clientes, dias: d.dias || "", diarias: d.diarias, despesas: d.despesas, pixDion: d.pixDion, anterior, final, situacao, obs: d.obs || "" };
+    ultimoFelipe[k] = r;
+    linhas.push([rot, r.n, clientes, r.dias, d.diarias ?? "", d.despesas ?? "", d.pixDion ?? "", d.saldoInformado != null ? "" : anterior ?? "", final ?? "", situacao,
+      [s?.itens.join(" · "), r.obs].filter(Boolean).join(" · ")]);
+  }
+  if (guardar.length) await sheets.spreadsheets.values.batchUpdate({ spreadsheetId: SHEET_ID, requestBody: { valueInputOption: "RAW", data: guardar } });
+  return linhas;
+}
+
+function textoSaldoFelipe(k) {
+  const r = ultimoFelipe[k];
+  if (!r) return "";
+  const sinal = (n) => (n == null ? "—" : n >= 0 ? `a receber ${brl(n)}` : `recebeu a mais ${brl(-n)}`);
+  return `🧮 Felipe · semana ${r.rot}\n` +
+    `Saldo anterior: ${sinal(r.anterior)}\n` +
+    `Diárias: + ${brl(r.diarias || 0)}${r.dias ? ` (${r.dias})` : ""}\n` +
+    `Despesas: + ${brl(r.despesas || 0)}\n` +
+    `PIX de clientes com ele: − ${brl(r.clientes || 0)}\n` +
+    `PIX seu para ele: − ${brl(r.pixDion || 0)}\n` +
+    `👉 Resultado: ${r.situacao || "—"}`;
+}
+
+// toda segunda 9h: pergunta quais dias o Felipe trabalhou na semana passada (botões por dia)
+const fdEstado = new Map(); // chatId → { chave, rot, dias:Set, etapa }
+const tecladoDias = (st) => ({ inline_keyboard: [
+  DIAS.slice(0, 4).map((n, i) => ({ text: `${st.dias.has(i) ? "✅" : "▫️"} ${n}`, callback_data: `fd:t:${i}` })),
+  DIAS.slice(4).map((n, j) => ({ text: `${st.dias.has(j + 4) ? "✅" : "▫️"} ${n}`, callback_data: `fd:t:${j + 4}` })),
+  [{ text: `Confirmar (${st.dias.size} dia${st.dias.size === 1 ? "" : "s"})`, callback_data: "fd:ok" }],
+] });
+
+export async function perguntarDiasFelipe(chatId, semanasAtras = 1) {
+  if (!sheets || !tg) return;
+  const s = semanaDe(new Date(Date.now() - semanasAtras * 7 * 86400000));
+  const d = (await lerDiariasFelipe())[s.chave];
+  const dias = new Set();
+  if (d?.dias) DIAS.forEach((n, i) => { if (new RegExp(`(^|\\W)${n}`, "i").test(d.dias.replace(/sab/gi, "sáb"))) dias.add(i); });
+  else [0, 1, 2, 3, 4].forEach((i) => dias.add(i));
+  const st = { chave: s.chave, rot: s.rotulo, dias, etapa: "dias" };
+  fdEstado.set(String(chatId), st);
+  await tg("sendMessage", { chat_id: chatId, reply_markup: tecladoDias(st),
+    text: `👷 Quais dias o Felipe trabalhou na semana ${s.rotulo}?${d?.dias ? `\n(já anotado: ${d.dias})` : ""}\nToque para marcar ou desmarcar e depois em Confirmar. Dia de semana ${brl(110)}, sábado e domingo ${brl(160)}.` });
+}
+
+async function concluirDiasFelipe(chatId, st, despesas, pixDion) {
+  fdEstado.delete(String(chatId));
+  const idx = [...st.dias].sort((a, b) => a - b);
+  await gravarDiariaFelipe(st.chave, { dias: idx.map((i) => DIAS[i]).join(", ") || "nenhum", diarias: idx.reduce((t, i) => t + valorDia(i), 0), despesas, pixDion });
+  await atualizarReservas();
+  await enviar(chatId, `💾 Anotado na aba "${ABA_FELD}".\n\n${textoSaldoFelipe(st.chave)}`, true);
+}
+
+export async function botaoDiasFelipe(cq) {
+  const chatId = String(cq.message?.chat?.id || "");
+  await tg("answerCallbackQuery", { callback_query_id: cq.id });
+  const st = fdEstado.get(chatId);
+  if (!st) return enviar(chatId, "Essa pergunta já terminou. Mande !diarias para responder de novo.", true);
+  const [, acao, valor] = String(cq.data).split(":");
+  if (acao === "t" && st.etapa === "dias") {
+    const i = +valor; st.dias.has(i) ? st.dias.delete(i) : st.dias.add(i);
+    return tg("editMessageReplyMarkup", { chat_id: chatId, message_id: cq.message.message_id, reply_markup: tecladoDias(st) });
+  }
+  if (acao === "ok" && st.etapa === "dias") {
+    st.etapa = "extras";
+    return tg("sendMessage", { chat_id: chatId, reply_markup: { inline_keyboard: [[{ text: "Não teve", callback_data: "fd:nada" }]] },
+      text: `Teve despesa do Felipe (café etc.) ou PIX seu para ele nessa semana?\nDigite, por exemplo: despesa 29  ou  pix 300  ou  despesa 29 pix 300` });
+  }
+  if (acao === "nada" && st.etapa === "extras") return concluirDiasFelipe(chatId, st, 0, 0);
+}
+
+// resposta digitada (despesa / pix); devolve true se a mensagem era para essa pergunta
+export async function textoDiasFelipe(chatId, texto) {
+  const st = fdEstado.get(String(chatId));
+  if (!st || st.etapa !== "extras") return false;
+  const t = texto.toLowerCase();
+  const pega = (re) => { const m = t.match(re); return m ? numPlan(m[1]) : null; };
+  const despesas = pega(/despesa\D*([\d.,]+)/), pix = pega(/pix\D*([\d.,]+)/);
+  if (despesas == null && pix == null) {
+    if (/^(n[aã]o|nada|0)\b/.test(t.trim())) { await concluirDiasFelipe(chatId, st, 0, 0); return true; }
+    await enviar(chatId, "Não entendi. Digite assim: despesa 29  ou  pix 300  (ou toque em Não teve).", true);
+    return true;
+  }
+  await concluirDiasFelipe(chatId, st, despesas || 0, pix || 0);
+  return true;
+}
+
 // ---------- 5. reservas e pagamentos (aba refeita a cada hora) ----------
 // lê o que a equipe anota na descrição: "R$50 pago", "50,00 pago", "R$70 pix", "50 crédito mais 50 pix",
 // "[pago R$50 - 24/11/2026]", "antecipado 50 pago". Soma os valores e junta as formas de pagamento.
@@ -478,8 +641,9 @@ export async function atualizarReservas() {
     await sheets.spreadsheets.values.update({ spreadsheetId: SHEET_ID, range: `'${aba}'!A1`, valueInputOption: "RAW", requestBody: { values: [cab, ...valores] } });
   };
   await escrever(ABA_RES, CAB_RES, linhas);
-  await escrever(ABA_FEL, ["Semana (seg–dom)", "Reservas", "Felipe recebeu", "Detalhe"],
-    Object.keys(semanas).sort().map((k) => [semanas[k].rot, semanas[k].n, semanas[k].v, semanas[k].itens.join(" · ")]));
+  await escrever(ABA_FEL, ["Semana (seg–dom)", "Reservas", "PIX de clientes com o Felipe", "Dias trabalhados", "Diárias", "Despesas", "PIX do Dionizio",
+    "Saldo anterior", "Saldo final (+ a receber / − recebeu a mais)", "Situação", "Detalhe"],
+    await saldoFelipe(semanas, semanaDe(ini).chave >= ini.toLocaleDateString("en-CA", { timeZone: TZ }) ? semanaDe(ini).chave : semanaDe(new Date(ini.getTime() + 7 * 86400000)).chave));
   try { // a aba do Wagner pode ainda não existir: cria na primeira vez
     await escrever(ABA_WAG, ["Semana (seg–dom)", "Reservas", "Wagner pegou (dinheiro)", "Detalhe"],
       Object.keys(semanasWag).sort().map((k) => [semanasWag[k].rot, semanasWag[k].n, semanasWag[k].v, semanasWag[k].itens.join(" · ")]));
@@ -706,6 +870,8 @@ export async function iniciarRegistro(opcoes) {
   cron.schedule("0 21 * * 0", () => felipeDaSemana(adminChat).catch((e) => console.error("Registro (felipe):", e.message)), { timezone: TZ });
   // toda segunda 9h: dinheiro que ficou com o Wagner na semana passada (seg–dom), para descontar no pagamento dele
   cron.schedule("0 9 * * 1", () => wagnerDaSemana(adminChat, 1).catch((e) => console.error("Registro (wagner):", e.message)), { timezone: TZ });
+  // toda segunda 9h05: pergunta quais dias o Felipe trabalhou na semana passada e mostra o saldo dele
+  cron.schedule("5 9 * * 1", () => perguntarDiasFelipe(adminChat, 1).catch((e) => console.error("Registro (diárias felipe):", e.message)), { timezone: TZ });
   cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
   // resumo das 22h desligado a pedido (03/12): o registro continua na planilha e no comando !registro
   console.log("📒 Registro da agenda ligado.");
