@@ -525,7 +525,7 @@ export async function textoDiasFelipe(chatId, texto) {
 // lê o que a equipe anota na descrição: "R$50 pago", "50,00 pago", "R$70 pix", "50 crédito mais 50 pix",
 // "[pago R$50 - 24/11/2026]", "antecipado 50 pago". Soma os valores e junta as formas de pagamento.
 // "devendo" / "em aberto" é o que o cliente ainda deve (não entra no pago): "R$70 pago +170 devendo", "R$850 em aberto"
-const DEVE_RE = /devendo|em aberto/i;
+const DEVE_RE = /devendo|em aberto|n[aã]o pag/i;
 export function lerPagamentos(desc) {
   const notas = [], formas = new Set();
   let pago = 0, felipe = 0, wagner = 0, devendo = 0;
@@ -570,7 +570,7 @@ export function lerPagamentos(desc) {
     // a agenda diz "dinheiro"; a planilha conta esse dinheiro como do Wagner
     const din = fx[0].match(/dinheiro R\$\s*([\d.]+(?:,\d{1,2})?)/i);
     const wagFx = din ? num(din[1]) : /^dinheiro$/i.test(forma) && tot ? num(tot[1]) : /^misto$/i.test(forma) ? wagner : 0;
-    if (tot) return { pago: num(tot[1]), felipe: felFx, wagner: wagFx, devendo, formas: forma, notas: notas.join(" · "), totalFechado: true };
+    if (tot) return { pago: num(tot[1]), felipe: felFx, wagner: wagFx, devendo: 0, formas: forma, notas: notas.join(" · "), totalFechado: true };
   }
   return { pago, felipe, wagner, devendo, formas: [...formas].join(" + "), notas: notas.join(" · ") };
 }
@@ -607,9 +607,9 @@ export async function atualizarReservas() {
       const calTabela = cancelada ? calIds[unidade === "Aclimação" ? 0 : 1] : calId;
       const v = { ...(valorTabela(ev, calTabela) || {}) };
       const p = pp;
-      if (p.totalFechado) v.total = p.pago; // valor real informado no fechamento
+      if (p.totalFechado) v.total = p.pago; // valor real informado no fechamento (vale mais que "devendo" antigo)
       // o que está anotado como "devendo"/"em aberto" vale mais que a conta pela tabela
-      const falta = cancelada || hist ? "" : p.devendo ? p.devendo : v.total != null ? Math.max(0, v.total - p.pago) : "";
+      const falta = cancelada || hist || p.naoVeio ? "" : p.devendo ? p.devendo : v.total != null ? Math.max(0, v.total - p.pago) : "";
       const pedido = (titulo + desc).includes("*")
         ? desc.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l)).join(" · ") || "(ver WhatsApp)" : "";
       const tel = ((desc + " " + titulo).match(/(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/) || [""])[0].replace(/\D/g, "");
