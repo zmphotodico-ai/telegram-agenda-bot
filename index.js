@@ -2216,6 +2216,10 @@ app.post("/webhook", async (req, res) => {
         await resetarAvisosClientesReais(chatId, confirmar);
         return;
       }
+      if (textoMensagem === '!pedidos' || textoMensagem.startsWith('!pedidos ')) {
+        await comandoPedidos(message.text.trim().slice(8), chatId);
+        return;
+      }
       if (textoMensagem === '!conferir') {
         await sendMessage(chatId, '🔎 Conferindo a agenda dos próximos 60 dias, um instante...');
         await rodarConferencia(chatId, true);
@@ -2235,6 +2239,7 @@ app.post("/webhook", async (req, res) => {
           "!confirmarpagamento [telefone] [valor] — marca reservas como pagas (para de cobrar)\n" +
           "!resetaravisos — mostra quantas reservas seriam resetadas (!resetaravisos confirmar executa)\n" +
           "!agenda [estúdio/unidade] [semana/data] — mostra a agenda (ex.: !agenda A semana)\n" +
+          "!pedidos — lista os pedidos do site que ainda não viraram reserva; !pedidos maria (ou final do telefone, ou nº da lista) traz o pedido de volta com os botões\n" +
           "!conferir — confere a agenda (estúdio errado, sem estúdio ou horário sobreposto); só avisa, não muda nada\n" +
           "!vagos [estúdio/unidade] [semana/data] — mostra só os horários livres (ex.: !vagos bela vista hoje)\n" +
           "!status — diz se o respondedor está ligado\n" +
@@ -2589,6 +2594,64 @@ async function atualizarBotoesPedido(id, p) {
     chat_id: p.chatId, message_id: p.messageId,
     reply_markup: { inline_keyboard: tecladoPedido(id, p) },
   });
+}
+
+// !pedidos — pedidos do site ainda em aberto (nem reservados nem ignorados), do mais novo ao mais antigo.
+// Com termo (nome, pedaço do telefone ou o nº da lista), reenvia o cartão no fim do chat com os botões.
+// Os pedidos ficam só na memória: os de antes da última publicação do robô não aparecem.
+const ROBO_INICIO = Date.now();
+function pedidosEmAberto() {
+  const agora = Date.now();
+  return [...pedidosSite.entries()]
+    .filter(([, p]) => p.messageId && !p.reservado && !p.ignorado && agora - p.criado <= PEDIDO_VALIDADE_MS)
+    .sort((a, b) => b[1].criado - a[1].criado);
+}
+
+function haQuanto(ms) {
+  const min = Math.max(1, Math.round((Date.now() - ms) / 60000));
+  if (min < 60) return `há ${min} min`;
+  const h = Math.round(min / 60);
+  if (h < 24) return `há ${h}h`;
+  const d = Math.round(h / 24);
+  return `há ${d} ${d === 1 ? "dia" : "dias"}`;
+}
+
+function linhaPedidoCurta(p) {
+  const v = calcularValorPedido(p);
+  const estado = p.segurado ? "segurado como pré" : p.enviado ? "valor enviado" : "valor ainda não enviado";
+  return `${p.nome} · ${diaDoPedido(p)} ${p.inicio}–${p.fim} · Estúdio ${p.estudio} ${UNIDADES_PEDIDO[p.unidade].nome}` +
+    ` · antecipado ${v ? reais(v.antecipado) : "a combinar"} · ${estado} · pedido ${haQuanto(p.criado)}`;
+}
+
+async function reenviarCartaoPedido(id, p, chatId) {
+  p.regraInicial = await conferirPedido(p); // agenda conferida de novo agora
+  const r = await telegram("sendMessage", {
+    chat_id: chatId,
+    text: `🔁 Pedido feito ${haQuanto(p.criado)} (agenda conferida agora)\n` + montarAvisoPedido(p),
+    reply_markup: { inline_keyboard: tecladoPedido(id, p) },
+  });
+  if (r?.result?.message_id) { p.chatId = chatId; p.messageId = r.result.message_id; }
+}
+
+async function comandoPedidos(termo, chatId) {
+  const lista = pedidosEmAberto();
+  const desde = new Date(ROBO_INICIO).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const nota = `(pedidos de antes de ${desde}, quando o robô foi reiniciado, não ficam guardados: para esses use !agendar ... pago)`;
+  if (!lista.length) return sendMessage(chatId, `📋 Nenhum pedido do site em aberto.\n${nota}`, true);
+  termo = (termo || "").trim();
+  if (!termo) {
+    const linhas = lista.map(([, p], i) => `${i + 1}. ${linhaPedidoCurta(p)}`);
+    return sendMessage(chatId, `📋 Pedidos do site em aberto (${lista.length}):\n\n${linhas.join("\n\n")}\n\n` +
+      `Para trazer o pedido com os botões: !pedidos 1 · !pedidos maria · !pedidos 8888\n${nota}`, true);
+  }
+  let achados;
+  const digitos = termo.replace(/\D/g, "");
+  if (/^\d{1,2}$/.test(termo) && Number(termo) >= 1 && Number(termo) <= lista.length) achados = [lista[Number(termo) - 1]];
+  else if (digitos.length >= 3 && digitos.length === termo.replace(/[\s().+-]/g, "").length) achados = lista.filter(([, p]) => digitos.length <= 4 ? p.telefoneChave.endsWith(digitos) : p.telefoneChave.includes(digitos));
+  else achados = lista.filter(([, p]) => normalizar(p.nome).includes(normalizar(termo)));
+  if (!achados.length) return sendMessage(chatId, `🔍 Nenhum pedido do site em aberto para "${termo}". Use !pedidos para ver a lista.\n${nota}`, true);
+  if (achados.length > 5) return sendMessage(chatId, `🔍 ${achados.length} pedidos para "${termo}". Seja mais específico (nome completo ou final do telefone).`, true);
+  for (const [id, p] of achados) await reenviarCartaoPedido(id, p, chatId);
 }
 
 function dadosDoEvento(p) {
