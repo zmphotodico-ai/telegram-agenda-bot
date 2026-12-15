@@ -147,6 +147,7 @@ export function instrumentar(calendar) {
         registrar({ quem: quemAgora(), acao: "cancelou (foi para Cancelados)", calId, depois: d });
       } else {
         registrar({ quem: quemAgora(), acao: "criou", calId, depois: d });
+        radarDuplicada(calId, d);
       }
     } catch (e) { console.error("Registro (insert):", e.message); }
     return r;
@@ -233,6 +234,7 @@ async function vigiar() {
           quem: novo ? `direto no Google Agenda (${d.creator || "?"})` : "direto no Google Agenda",
           acao: novo ? "criou" : "alterou", calId, depois: d, mudou: novo ? "" : "(evento fora da janela carregada)",
         });
+        if (novo) await radarDuplicada(calId, d);
       } else {
         const m = oQueMudou(a, d);
         if (m.length) registrar({ quem: "direto no Google Agenda", acao: m.length === 1 && m[0] === "anotação" ? "anotação" : "alterou", calId, antes: a, depois: d, mudou: m.join("; ") });
@@ -242,6 +244,45 @@ async function vigiar() {
   }
   for (const [k, t] of tocados) if (Date.now() - t > JANELA_BOT_MS * 2) tocados.delete(k);
   await esvaziarFila();
+}
+
+// ---------- 2b. radar: mesmo cliente com 2 reservas (remarcação sem apagar a antiga) ----------
+// 15/12: o Adriano pediu para mudar de ter 15/12 para qui 17/12; marcaram a nova e a antiga ficou na agenda.
+// Ao criar uma reserva, se o mesmo telefone já tem outra reserva futura, avisa o admin para conferir.
+const TEL_RE = /(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/;
+function telDe(r) {
+  const m = `${r?.description || ""} ${r?.summary || ""}`.match(TEL_RE);
+  return m ? m[0].replace(/\D/g, "").slice(-8) : "";
+}
+const avisadasDup = new Set();
+async function radarDuplicada(calId, d) {
+  try {
+    if (!enviar || !adminChat || !d || calId === calIds[2]) return;
+    const tel = telDe(d);
+    if (!tel) return;
+    const agora = Date.now(), outras = [];
+    for (const [k, r] of snapshot) {
+      const c = k.slice(0, k.lastIndexOf("|"));
+      if (c === calIds[2] || !calIds.includes(c) || r.id === d.id || !r.ini) continue;
+      if (new Date(r.fim || r.ini).getTime() < agora || telDe(r) !== tel) continue;
+      if (r.fim === d.ini || r.ini === d.fim) continue; // horário emendado no mesmo dia: continuação, não remarcação
+      if (r.ini === d.ini && r.fim === d.fim) continue; // mesmo horário em outro estúdio: reserva de vários estúdios juntos
+      outras.push({ c, r });
+    }
+    if (!outras.length) return;
+    const chave = [d.id, ...outras.map((o) => o.r.id)].sort().join(",");
+    if (avisadasDup.has(chave)) return;
+    avisadasDup.add(chave);
+    const pagas = [d, ...outras.map((o) => o.r)].filter((r) => lerPagamentos(r.description).pago > 0).length;
+    const nome = nomeCliente(d.description) || d.summary;
+    const msg = `⚠️ Possível remarcação sem apagar a antiga\n${nome} (final ${tel.slice(-4)}) agora tem ${outras.length + 1} reservas:\n` +
+      `🆕 ${nomeAgenda(calId)} · ${d.summary} · ${quando(d)}\n` +
+      outras.map((o) => `• ${nomeAgenda(o.c)} · ${o.r.summary} · ${quando(o.r)}`).join("\n") +
+      `\n\nSe o cliente pediu para MUDAR o horário, apague (ou cancele) a reserva antiga.` +
+      (pagas > 1 ? `\n💰 O sinal aparece como pago em ${pagas} reservas: pode estar contado 2 vezes.` : "") +
+      `\nSe são reservas diferentes mesmo, ignore este aviso.`;
+    await enviar(adminChat, msg, true);
+  } catch (e) { console.error("Registro (radar duplicada):", e.message); }
 }
 
 // ---------- 3. resumo do dia ----------
