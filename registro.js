@@ -650,7 +650,8 @@ export async function atualizarReservas() {
       const p = pp;
       if (p.totalFechado) v.total = p.pago; // valor real informado no fechamento (vale mais que "devendo" antigo)
       // o que está anotado como "devendo"/"em aberto" vale mais que a conta pela tabela
-      const falta = cancelada || hist || p.naoVeio ? "" : p.devendo ? p.devendo : v.total != null ? Math.max(0, v.total - p.pago) : "";
+      // no histórico só conta o que foi anotado como dívida ("R$560 não pagou")
+      const falta = cancelada || p.naoVeio ? "" : hist ? (p.devendo || "") : p.devendo ? p.devendo : v.total != null ? Math.max(0, v.total - p.pago) : "";
       const pedido = (titulo + desc).includes("*")
         ? desc.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !/^\[cobrado|^\[pago|^antecipado|^\[cancelado|^R\$|pago$/i.test(l)).join(" · ") || "(ver WhatsApp)" : "";
       const tel = ((desc + " " + titulo).match(/(?:\+?55\s?)?\(?\d{2}\)?[\s.-]?\d{4,5}[\s.-]?\d{4}/) || [""])[0].replace(/\D/g, "");
