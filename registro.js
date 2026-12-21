@@ -3,6 +3,7 @@
 //  1. o que a equipe faz pelo robô (com o nome de quem mandou o comando no Telegram);
 //  2. o que alguém muda direto no Google Agenda (celular/computador), achado por um vigia a cada 2 min.
 // Também manda um resumo do dia no Telegram (22h) e responde ao comando !registro.
+// Desde 20/12/2026: suspeitas de erro na agenda (seção 2c), na hora e às 19h; comando !suspeitas.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { google } from "googleapis";
 import cron from "node-cron";
@@ -10,7 +11,7 @@ import cron from "node-cron";
 const TZ = "America/Sao_Paulo";
 const SHEET_ID = process.env.REGISTRO_SHEET_ID || "1Kq6KSbsVDlBOVBM7C7YROo9zHb-tXQfD5vytzVOqO_k";
 const LINK_PLANILHA = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/edit`;
-const ABA_REG = "Alterações", ABA_RES = "Reservas e pagamentos", ABA_MES = "Resumo por mês", ABA_FEL = "Felipe por semana", ABA_WAG = "Wagner por semana";
+const ABA_REG = "Alterações", ABA_RES = "Reservas e pagamentos", ABA_MES = "Resumo por mês", ABA_FEL = "Felipe por semana", ABA_WAG = "Wagner por semana", ABA_SUS = "Suspeitas";
 const FELIPE_RE = /felipe|(^|[^a-zà-ú])f[eé](?![a-zà-ú])|bolpato/i; // anotação de pagamento que foi para o Felipe
 // 06/12/2026: todo pagamento em dinheiro fica com o Wagner, que desconta do que o Dionizio deve a ele (acerto toda segunda)
 const DINHEIRO_RE = /dinheiro|esp[eé]cie/i;
@@ -55,6 +56,7 @@ function resumo(ev) {
     ini: ev.start?.dateTime || ev.start?.date || "",
     fim: ev.end?.dateTime || ev.end?.date || "",
     creator: ev.creator?.email || "",
+    link: ev.htmlLink || "",
   };
 }
 function quando(r) {
@@ -85,7 +87,7 @@ async function prepararAbas() {
   const abas = meta.data.sheets.map((s) => s.properties);
   const reqs = [];
   if (!abas.some((a) => a.title === ABA_REG)) reqs.push({ updateSheetProperties: { properties: { sheetId: abas[0].sheetId, title: ABA_REG }, fields: "title" } });
-  for (const nome of [ABA_RES, ABA_MES, ABA_FEL]) if (!abas.some((a) => a.title === nome)) reqs.push({ addSheet: { properties: { title: nome } } });
+  for (const nome of [ABA_RES, ABA_MES, ABA_FEL, ABA_SUS]) if (!abas.some((a) => a.title === nome)) reqs.push({ addSheet: { properties: { title: nome } } });
   if (reqs.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId: SHEET_ID, requestBody: { requests: reqs } });
 }
 
@@ -148,6 +150,7 @@ export function instrumentar(calendar) {
       } else {
         registrar({ quem: quemAgora(), acao: "criou", calId, depois: d });
         radarDuplicada(calId, d);
+        aposMudanca(calId, null, d);
       }
     } catch (e) { console.error("Registro (insert):", e.message); }
     return r;
@@ -162,6 +165,7 @@ export function instrumentar(calendar) {
       tocados.set(k, Date.now()); snapshot.set(k, d);
       const m = a ? oQueMudou(a, d) : ["(sem dados de antes)"];
       if (m.length) registrar({ quem: quemAgora(), acao: m.length === 1 && m[0] === "anotação" ? "anotação" : "alterou", calId, antes: a, depois: d, mudou: m.join("; ") });
+      aposMudanca(calId, a, d);
     } catch (e) { console.error("Registro (patch):", e.message); }
     return r;
   };
@@ -238,12 +242,16 @@ async function vigiar() {
       } else {
         const m = oQueMudou(a, d);
         if (m.length) registrar({ quem: "direto no Google Agenda", acao: m.length === 1 && m[0] === "anotação" ? "anotação" : "alterou", calId, antes: a, depois: d, mudou: m.join("; ") });
+        // evento já em Cancelados que continua sendo editado: pode ter sido cancelado por engano (Mylena, 16/12)
+        if (m.length && calId === calIds[2] && new Date(d.fim || d.ini).getTime() > Date.now()) agendarConferencia(calId, d.id, "cancelados");
       }
       snapshot.set(k, d);
+      aposMudanca(calId, a, d);
     }
   }
   for (const [k, t] of tocados) if (Date.now() - t > JANELA_BOT_MS * 2) tocados.delete(k);
   await esvaziarFila();
+  await conferirPendentes().catch((e) => console.error("Registro (suspeitas):", e.message));
 }
 
 // ---------- 2b. radar: mesmo cliente com 2 reservas (remarcação sem apagar a antiga) ----------
@@ -283,6 +291,219 @@ async function radarDuplicada(calId, d) {
       `\nSe são reservas diferentes mesmo, ignore este aviso.`;
     await enviar(adminChat, msg, true);
   } catch (e) { console.error("Registro (radar duplicada):", e.message); }
+}
+
+// ---------- 2c. suspeitas de erro na agenda (pedido do usuário em 20/12/2026) ----------
+// NA HORA (o vigia confere 4 min depois da última mudança, para não pegar uma edição pela metade):
+//   encavalado no mesmo estúdio (AB = A + B) · estúdio na agenda da outra unidade · horário do título ≠ horário do evento
+//   · reserva em dia fechado (25/12, 01/01) ou depois das 12h em 24/12 e 31/12 · evento em Cancelados sendo editado
+//   · "não veio" gravado com outra reserva do mesmo telefone a até 3 dias (remarcação?)
+// 19h (amanhã e depois): tudo acima + mesmo telefone com 2 reservas futuras · "pré" com pagamento / sem "pré" e sem
+//   pagamento · "pré" de amanhã sem sinal · sem telefone · pago bem acima da tabela.
+// Cada suspeita tem o botão "Está certo": não avisa mais. Fica guardado na aba "Suspeitas" da planilha.
+// Fim de semana com menos de 3h NÃO entra: a equipe marca 2h no fim de semana o tempo todo.
+const CAB_SUS = ["Data", "Hora", "Chave", "Tipo", "Agenda", "Título", "Quando", "Situação", "Detalhe"];
+const ESPERA_SUS_MS = 4 * 60 * 1000;
+const FREQUENTES_RE = /kariston|lion|dany|dani lin|raffa/i; // clientes que sempre têm várias reservas (não entram no "mesmo telefone")
+const suspeitas = new Map();     // chave → "avisado" | "está certo"
+const idsCurtos = new Map();     // id do botão → { chave, s, calId, r }
+const pendentes = new Map();     // "calId|eventId" → { t, motivos: Set }
+
+const ESTUDIOS_ACL = ["A", "B", "C", "D", "AB"], ESTUDIOS_BV = ["1", "2", "3"];
+const conflitam = (a, b) => a === b || (a === "AB" && (b === "A" || b === "B")) || (b === "AB" && (a === "A" || a === "B"));
+const ehBloq = (r) => /BLOQ|FECHAD|MANUTEN/i.test(r?.summary || "");
+const ehReserva = (r) => r && r.ini && r.ini.length > 10 && !ehBloq(r);
+const diaSP = (iso) => new Date(iso).toLocaleDateString("en-CA", { timeZone: TZ });
+const minSP = (iso) => { const d = new Date(iso); return ((d.getUTCHours() + 21) % 24) * 60 + d.getUTCMinutes(); };
+const hm = (m) => `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const calDe = (k) => k.slice(0, k.lastIndexOf("|"));
+function idCurto(chave) { let h = 5381; for (const c of chave) h = ((h * 33) ^ c.charCodeAt(0)) >>> 0; return h.toString(36); }
+const comoEv = (r) => ({ id: r.id, summary: r.summary, description: r.description, start: { dateTime: r.ini }, end: { dateTime: r.fim } });
+
+// "14-16/B", "10:30-12:30/D", "13:30-15:30/1", "9h-11h30" → { ini, fim } em minutos; títulos sem "-" (ex.: "10:12/D") não são lidos
+export function horarioDoTitulo(summary) {
+  const m = (summary || "").match(/(\d{1,2})(?:\s*[:h.]\s*(\d{2}))?\s*h?\s*[-–]\s*(\d{1,2})(?:\s*[:h.]\s*(\d{2}))?/);
+  if (!m) return null;
+  const ini = +m[1] * 60 + +(m[2] || 0), fim = +m[3] * 60 + +(m[4] || 0);
+  if (+m[1] > 24 || +m[3] > 24 || +(m[2] || 0) > 59 || +(m[4] || 0) > 59) return null;
+  return { ini: ini % 1440, fim: fim % 1440 };
+}
+
+// problemas que valem aviso na hora (itens 1, 2, 3 e 5)
+function problemasGraves(calId, r) {
+  const out = [];
+  if (!ehReserva(r) || calId === calIds[2]) return out;
+  const est = estudio(r.summary);
+  if (calId === calIds[0] && ESTUDIOS_BV.includes(est)) out.push({ tipo: "agenda", ids: [r.id], txt: `Estúdio ${est} é da Bela Vista, mas a reserva está na agenda da Aclimação` });
+  if (calId === calIds[1] && ESTUDIOS_ACL.includes(est)) out.push({ tipo: "agenda", ids: [r.id], txt: `Estúdio ${est} é da Aclimação, mas a reserva está na agenda da Bela Vista` });
+  if (est === "?") out.push({ tipo: "sem-estudio", ids: [r.id], txt: `O título não diz o estúdio` });
+  const t = horarioDoTitulo(r.summary), i = minSP(r.ini), f = minSP(r.fim);
+  const difere = (a, b) => Math.min(Math.abs(a - b), 1440 - Math.abs(a - b)) > 5; // até 5 min de folga (ex.: "00:00" × 23:55)
+  if (t && (difere(t.ini, i) || difere(t.fim, f))) out.push({ tipo: "titulo", ids: [r.id], txt: `O título diz ${hm(t.ini)}–${hm(t.fim)}, mas o evento está das ${hm(i)} às ${hm(f)}` });
+  if (est !== "?") {
+    const ri = new Date(r.ini), rf = new Date(r.fim);
+    for (const [k, o] of snapshot) {
+      if (calDe(k) !== calId || o.id === r.id || !o.ini || o.ini.length <= 10) continue;
+      if (!(new Date(o.ini) < rf && new Date(o.fim) > ri)) continue;
+      if (!conflitam(est, estudio(o.summary))) continue;
+      out.push({ tipo: "encavalado", ids: [r.id, o.id], txt: `Encavala com "${o.summary}" (${quando(o)}) · ${nomeCliente(o.description)}` });
+    }
+  }
+  const md = diaSP(r.ini).slice(5);
+  if (md === "12-25" || md === "01-01") out.push({ tipo: "fechado", ids: [r.id], txt: `Em ${md === "12-25" ? "25/12" : "01/01"} o estúdio está fechado` });
+  else if ((md === "12-24" || md === "12-31") && (f > 12 * 60 || f <= i)) out.push({ tipo: "fechado", ids: [r.id], txt: `Em ${md === "12-24" ? "24/12" : "31/12"} o estúdio só abre até as 12h` });
+  return out;
+}
+
+// outros telefones iguais em reservas futuras (item 4)
+function mesmoTelefone(calId, r, dias = null) {
+  const tel = telDe(r);
+  if (!tel || FREQUENTES_RE.test(nomeCliente(r.description))) return [];
+  const out = [], agora = Date.now();
+  for (const [k, o] of snapshot) {
+    const c = calDe(k);
+    if (c === calIds[2] || !calIds.includes(c) || o.id === r.id || !ehReserva(o) || telDe(o) !== tel) continue;
+    if (dias == null && new Date(o.fim).getTime() < agora) continue;
+    if (dias != null && Math.abs(new Date(o.ini) - new Date(r.ini)) > dias * 86400000) continue;
+    if (o.fim === r.ini || o.ini === r.fim) continue;          // horário emendado: continuação
+    if (o.ini === r.ini && o.fim === r.fim) continue;          // mesmo horário em outro estúdio
+    out.push({ c, o });
+  }
+  return out;
+}
+
+// todas as suspeitas de uma reserva (lista das 19h e !suspeitas)
+function todasSuspeitas(calId, r) {
+  const out = problemasGraves(calId, r);
+  if (!ehReserva(r) || calId === calIds[2]) return out;
+  for (const { c, o } of mesmoTelefone(calId, r))
+    out.push({ tipo: "telefone", ids: [r.id, o.id], txt: `Mesmo telefone tem outra reserva: ${nomeAgenda(c)} · ${o.summary} · ${quando(o)} (remarcação sem apagar a antiga?)` });
+  const p = lerPagamentos(r.description), pre = /pr[eé](\W|$)/i.test(r.summary);
+  if (pre && p.pago > 0) out.push({ tipo: "pre-pago", ids: [r.id], txt: `Título ainda com "pré", mas tem pagamento anotado (${brl(p.pago)})` });
+  if (!pre && !p.pago && !p.naoVeio) out.push({ tipo: "sem-pagamento", ids: [r.id], txt: `Sem "pré" no título e sem nenhum pagamento anotado` });
+  const amanha = new Date(Date.now() + 86400000).toLocaleDateString("en-CA", { timeZone: TZ });
+  if (pre && !p.pago && diaSP(r.ini) === amanha) out.push({ tipo: "pre-amanha", ids: [r.id], txt: `É amanhã e continua "pré", sem sinal` });
+  if (!temTelefone(`${r.description} ${r.summary}`)) out.push({ tipo: "sem-telefone", ids: [r.id], txt: `Sem telefone na descrição` });
+  const v = valorTabela(comoEv(r), calId) || {};
+  if (v.total && p.pago > v.total + 50) out.push({ tipo: "acima-tabela", ids: [r.id], txt: `Pago ${brl(p.pago)}, tabela ${brl(v.total)}: conferir extras ou pagamento contado 2 vezes` });
+  return out;
+}
+
+const chaveDe = (s) => `${s.tipo}|${[...s.ids].sort().join(",")}`;
+function guardar(chave, situacao, s, calId, r) {
+  suspeitas.set(chave, situacao);
+  if (!sheets) return;
+  const { data, hora } = dataHora();
+  sheets.spreadsheets.values.append({
+    spreadsheetId: SHEET_ID, range: `'${ABA_SUS}'!A:I`, valueInputOption: "RAW", insertDataOption: "INSERT_ROWS",
+    requestBody: { values: [[data, hora, chave, s?.tipo || "", calId ? nomeAgenda(calId) : "", r?.summary || "", r ? quando(r) : "", situacao, s?.txt || ""]] },
+  }).catch((e) => console.error("Registro (suspeitas, planilha):", e.message));
+}
+async function carregarSuspeitas() {
+  if (!sheets) return;
+  const r = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: `'${ABA_SUS}'!A1:I` });
+  const v = r.data.values || [];
+  if (!v.length) await sheets.spreadsheets.values.update({ spreadsheetId: SHEET_ID, range: `'${ABA_SUS}'!A1`, valueInputOption: "RAW", requestBody: { values: [CAB_SUS] } });
+  for (const l of v.slice(1)) if (l[2] && (l[7] === "está certo" || suspeitas.get(l[2]) !== "está certo")) suspeitas.set(l[2], l[7]);
+  console.log(`Registro: ${suspeitas.size} suspeitas já avisadas carregadas.`);
+}
+
+function botaoSus(chave, s, calId, r) {
+  const id = idCurto(chave);
+  idsCurtos.set(id, { chave, s, calId, r });
+  return id;
+}
+
+async function avisarNaHora(calId, r, s) {
+  const chave = chaveDe(s);
+  if (suspeitas.has(chave)) return;
+  guardar(chave, "avisado", s, calId, r);
+  const texto = `🔎 Suspeita na agenda\n${nomeAgenda(calId)} · ${r.summary} · ${quando(r)}\n👤 ${nomeCliente(r.description)}\n👉 ${s.txt}`;
+  const linha = [{ text: "✅ Está certo", callback_data: `sp:${botaoSus(chave, s, calId, r)}` }];
+  if (r.link) linha.push({ text: "Abrir na agenda", url: r.link });
+  if (tg) await tg("sendMessage", { chat_id: adminChat, text: texto, reply_markup: { inline_keyboard: [linha] } });
+  else await enviar(adminChat, texto, true);
+}
+
+// chamada a cada criação/alteração (pelo robô ou direto no Google Agenda)
+function aposMudanca(calId, a, d) {
+  try {
+    if (!d || !adminChat) return;
+    if (calId !== calIds[2]) agendarConferencia(calId, d.id, "graves");
+    const nv = (x) => /\[fechamento[^\]]*n[aã]o veio/i.test(x?.description || "");
+    if (calId !== calIds[2] && nv(d) && !nv(a)) agendarConferencia(calId, d.id, "naoveio");
+  } catch (e) { console.error("Registro (suspeitas):", e.message); }
+}
+function agendarConferencia(calId, eventId, motivo) {
+  const k = `${calId}|${eventId}`, p = pendentes.get(k) || { motivos: new Set() };
+  p.t = Date.now(); p.motivos.add(motivo);
+  pendentes.set(k, p);
+}
+
+// a cada volta do vigia: confere o que ficou parado por 4 min (a edição terminou) e avisa o que continua errado
+async function conferirPendentes() {
+  if (!adminChat) return;
+  for (const [k, p] of pendentes) {
+    if (Date.now() - p.t < ESPERA_SUS_MS) continue;
+    pendentes.delete(k);
+    const calId = calDe(k), r = snapshot.get(k);
+    if (!r || new Date(r.fim || r.ini).getTime() < Date.now() - 86400000) continue; // apagado ou já passou
+    if (p.motivos.has("graves")) for (const s of problemasGraves(calId, r)) await avisarNaHora(calId, r, s);
+    if (p.motivos.has("cancelados"))
+      await avisarNaHora(calId, r, { tipo: "cancelados", ids: [r.id], txt: "Este evento está em Cancelados, mas alguém continua mexendo nele. Foi cancelado mesmo?" });
+    if (p.motivos.has("naoveio")) {
+      const outras = mesmoTelefone(calId, r, 3);
+      if (outras.length) await avisarNaHora(calId, r, { tipo: "naoveio", ids: [r.id],
+        txt: `Gravado "não veio", mas o mesmo telefone tem ${outras.map(({ c, o }) => `${nomeAgenda(c)} · ${o.summary} · ${quando(o)}`).join("; ")}. Foi remarcação? Se o cliente veio na outra, corrija o "não veio".` });
+    }
+  }
+}
+
+// lista das 19h (e !suspeitas): reservas de amanhã e depois de amanhã
+function calcularLista() {
+  const hojeSP = new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+  const ini = new Date(`${hojeSP}T00:00:00-03:00`); ini.setDate(ini.getDate() + 1);
+  const fim = new Date(ini); fim.setDate(fim.getDate() + 2);
+  const itens = [];
+  for (const [k, r] of snapshot) {
+    const calId = calDe(k);
+    if (calId === calIds[2] || !calIds.includes(calId) || !ehReserva(r)) continue;
+    const t = new Date(r.ini);
+    if (t < ini || t >= fim) continue;
+    for (const s of todasSuspeitas(calId, r)) {
+      const chave = chaveDe(s);
+      if (suspeitas.get(chave) === "está certo") continue;
+      if (s.tipo === "encavalado" || s.tipo === "telefone") { if (itens.some((x) => x.chave === chave)) continue; }
+      itens.push({ chave, s, calId, r, t: t.getTime() });
+    }
+  }
+  return itens.sort((a, b) => a.t - b.t);
+}
+export async function listaSuspeitas(destino) {
+  if (!orig) return;
+  const itens = calcularLista();
+  if (!itens.length) return enviar(destino, "🔎 Agenda de amanhã e depois: nenhuma suspeita de erro.", true);
+  const h = (iso) => new Date(iso).toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
+  const linhas = itens.map((x, n) => {
+    const dia = new Date(x.r.ini).toLocaleDateString("pt-BR", { timeZone: TZ, weekday: "short", day: "2-digit", month: "2-digit" });
+    return `${n + 1}. ${dia} ${h(x.r.ini)}–${h(x.r.fim)} · ${x.calId === calIds[1] ? "BV" : "Acl"} ${estudio(x.r.summary)} · ${nomeCliente(x.r.description)}\n     👉 ${x.s.txt}`;
+  });
+  const texto = `🔎 Suspeitas na agenda (amanhã e depois): ${itens.length}\n\n${linhas.join("\n\n")}\n\nToque no número quando estiver certo (não aviso mais desse).`;
+  const botoes = itens.slice(0, 40).map((x, n) => ({ text: `✅ ${n + 1}`, callback_data: `sp:${botaoSus(x.chave, x.s, x.calId, x.r)}` }));
+  const kb = []; for (let i = 0; i < botoes.length; i += 5) kb.push(botoes.slice(i, i + 5));
+  for (let k = 0; k < texto.length; k += 3900) {
+    const ultimo = k + 3900 >= texto.length;
+    await tg("sendMessage", { chat_id: destino, text: texto.slice(k, k + 3900), reply_markup: ultimo ? { inline_keyboard: kb } : undefined });
+  }
+}
+
+export async function botaoSuspeita(cq) {
+  const id = String(cq.data).split(":")[1];
+  if (!idsCurtos.has(id)) calcularLista().forEach((x) => botaoSus(x.chave, x.s, x.calId, x.r)); // depois de reiniciar o robô
+  const x = idsCurtos.get(id);
+  if (!x) return tg("answerCallbackQuery", { callback_query_id: cq.id, text: "Não achei essa suspeita (talvez já corrigida). Mande !suspeitas para ver a lista atual.", show_alert: true });
+  if (suspeitas.get(x.chave) !== "está certo") guardar(x.chave, "está certo", x.s, x.calId, x.r);
+  await tg("answerCallbackQuery", { callback_query_id: cq.id, text: `Ok: ${x.r.summary} marcado como certo. Não aviso mais.` });
 }
 
 // ---------- 3. resumo do dia ----------
@@ -898,6 +1119,7 @@ export async function iniciarRegistro(opcoes) {
     });
     sheets = google.sheets({ version: "v4", auth });
     await garantirCabecalho();
+    await carregarSuspeitas().catch((e) => console.error("Registro: suspeitas:", e.message));
   } catch (e) {
     console.error("Registro: planilha indisponível:", e.message);
     if (enviar && adminChat) await enviar(adminChat, `⚠️ Registro da agenda: não consegui abrir a planilha (${e.message}).`, true).catch(() => {});
@@ -914,6 +1136,8 @@ export async function iniciarRegistro(opcoes) {
   cron.schedule("0 9 * * 1", () => wagnerDaSemana(adminChat, 1).catch((e) => console.error("Registro (wagner):", e.message)), { timezone: TZ });
   // toda segunda 9h05: pergunta quais dias o Felipe trabalhou na semana passada e mostra o saldo dele
   cron.schedule("5 9 * * 1", () => perguntarDiasFelipe(adminChat, 1).catch((e) => console.error("Registro (diárias felipe):", e.message)), { timezone: TZ });
+  // 19h: suspeitas de erro nas reservas de amanhã e depois (os erros graves também avisam na hora, pelo vigia)
+  cron.schedule("0 19 * * *", () => listaSuspeitas(adminChat).catch((e) => console.error("Registro (suspeitas 19h):", e.message)), { timezone: TZ });
   cron.schedule("0 20 * * *", () => listaProximosDias(adminChat).catch((e) => console.error("Registro (lista):", e.message)), { timezone: TZ });
   // resumo das 22h desligado a pedido (03/12): o registro continua na planilha e no comando !registro
   console.log("📒 Registro da agenda ligado.");
