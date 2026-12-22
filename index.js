@@ -497,6 +497,150 @@ async function buscarPorNome(termo, destino = ADMIN_CHAT_ID) {
   await sendMessage(destino, msg);
 }
 
+// =====================================================================
+// RESUMO DAS RESERVAS DO CLIENTE (21/12/2026)
+// Lista curta das reservas futuras do mesmo telefone, no fim da mensagem ao cliente:
+//   23/12 Estúdio AB 19-21h ✅   (sem "pré" no título = reserva paga)
+//   09/01 Estúdio C 11-13h pré
+// Só lê a agenda: nunca cancela nem muda nada.
+// =====================================================================
+function horaCurta(d) {
+  const [h, m] = d.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", minute: "2-digit" }).split(":");
+  return m === "00" ? String(Number(h)) : `${Number(h)}:${m}`;
+}
+
+function ehPreReserva(ev) {
+  const titulo = normalizar(ev.summary || "");
+  if (/\[pago\b/.test(normalizar(ev.description || ""))) return false;
+  return /pre\b/.test(titulo); // "15-17/B pré", "15-17/Bpré", "9/11/2/Pre"
+}
+
+function linhaCurtaReserva(ev) {
+  const inicio = new Date(ev.start.dateTime || ev.start.date);
+  const fim = new Date(ev.end.dateTime || ev.end.date);
+  const dm = inicio.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit" });
+  const est = extrairEstudio(ev);
+  const textoEst = est ? `Estúdio ${est} ` : "";
+  return `${dm} ${textoEst}${horaCurta(inicio)}-${horaCurta(fim)}h ${ehPreReserva(ev) ? "pré" : "✅"}`;
+}
+
+async function eventosFuturosUnidades(diasFrente = 180) {
+  const agora = new Date();
+  const limite = new Date(agora.getTime() + diasFrente * 24 * 60 * 60 * 1000);
+  const todos = [];
+  for (const calId of CALENDAR_IDS.slice(0, 2)) {
+    let pageToken;
+    do {
+      const res = await calendar.events.list({
+        calendarId: calId, timeMin: agora.toISOString(), timeMax: limite.toISOString(),
+        singleEvents: true, orderBy: "startTime", maxResults: 2500, pageToken,
+      });
+      for (const ev of (res.data.items || [])) if (!ehBloqueio(ev)) todos.push({ ev, calId });
+      pageToken = res.data.nextPageToken;
+    } while (pageToken);
+  }
+  todos.sort((a, b) => new Date(a.ev.start.dateTime || a.ev.start.date) - new Date(b.ev.start.dateTime || b.ev.start.date));
+  return todos;
+}
+
+function telefoneDoEvento(ev) {
+  return extrairTelefone((ev.summary || "") + " " + (ev.description || ""));
+}
+
+function variantesDoAlvo(tel) {
+  const alvo = String(tel || "").replace(/\D/g, "");
+  if (alvo.length < 10) return [];
+  return variantesTelefone(alvo.length <= 11 ? "55" + alvo : alvo);
+}
+
+// texto para o fim da mensagem; "" se o cliente tiver menos de `minimo` reservas futuras
+function textoResumoReservas(eventos, minimo = 2) {
+  if (eventos.length < minimo) return "";
+  const MAX = 6;
+  const linhas = eventos.slice(0, MAX).map(({ ev }) => linhaCurtaReserva(ev));
+  if (eventos.length > MAX) linhas.push(`+ ${eventos.length - MAX} outras`);
+  return `Seus horários:\n${linhas.join("\n")}\nConfira e avise se algo precisar mudar.`;
+}
+
+// usado nas mensagens prontas do robô; se der erro, a mensagem sai sem a lista
+async function resumoReservasCliente(tel, minimo = 2) {
+  try {
+    const variantes = variantesDoAlvo(tel);
+    if (!variantes.length) return "";
+    const todos = await eventosFuturosUnidades();
+    const doCliente = todos.filter(({ ev }) => variantes.includes(telefoneDoEvento(ev)));
+    return textoResumoReservas(doCliente, minimo);
+  } catch (e) {
+    console.error("Erro ao montar o resumo de reservas do cliente:", e.message);
+    return "";
+  }
+}
+
+async function comMinhasReservas(texto, tel) {
+  const resumo = await resumoReservasCliente(tel);
+  return resumo ? `${texto}\n\n${resumo}` : texto;
+}
+
+// !cliente 11999998888  ou  !cliente maria
+async function comandoCliente(chatId, termo) {
+  termo = (termo || "").trim();
+  if (!termo) {
+    await sendMessage(chatId, "Escreva o telefone ou o nome. Ex.: !cliente 11999998888 ou !cliente maria", true);
+    return;
+  }
+  const todos = await eventosFuturosUnidades();
+  let variantes = variantesDoAlvo(termo);
+  if (!variantes.length) {
+    // por nome: acha o telefone nas reservas futuras com esse nome
+    const alvo = normalizar(termo);
+    const comNome = todos.filter(({ ev }) => normalizar((ev.summary || "") + " " + (ev.description || "")).includes(alvo));
+    const tels = [...new Set(comNome.map(({ ev }) => telefoneDoEvento(ev)).filter(Boolean))];
+    if (tels.length !== 1) {
+      if (!comNome.length) { await sendMessage(chatId, `🔍 Nenhuma reserva futura com "${termo}".`, true); return; }
+      const linhas = comNome.slice(0, 15).map(({ ev }) => `• ${linhaCurtaReserva(ev)} · ${extrairNome(ev) || ev.summary} · ${telefoneDoEvento(ev) || "SEM telefone"}`);
+      await sendMessage(chatId, `🔍 "${termo}" aparece em ${comNome.length} reserva(s) futura(s)${tels.length ? ` com ${tels.length} telefones diferentes` : " sem telefone"}. Use !cliente com o telefone:\n${linhas.join("\n")}`, true);
+      return;
+    }
+    variantes = variantesTelefone(tels[0]);
+  }
+  const doCliente = todos.filter(({ ev }) => variantes.includes(telefoneDoEvento(ev)));
+  if (!doCliente.length) {
+    await sendMessage(chatId, `🔍 Nenhuma reserva futura com o telefone ${termo}.`, true);
+    return;
+  }
+  const tel = telefoneDoEvento(doCliente[0].ev);
+  // reservas com o mesmo nome mas sem telefone: a lista do cliente ficaria incompleta
+  const nomes = [...new Set(doCliente.map(({ ev }) => normalizar(extrairNome(ev) || "")).filter(n => n.length >= 4))];
+  const ids = new Set(doCliente.map(({ ev }) => ev.id));
+  const semTel = todos.filter(({ ev }) => !ids.has(ev.id) && !telefoneDoEvento(ev) &&
+    nomes.some(n => normalizar((ev.summary || "") + " " + (ev.description || "")).includes(n)));
+  let aviso = "";
+  if (semTel.length) {
+    aviso = `\n⚠️ Achei também ${semTel.length} reserva(s) com o mesmo nome SEM telefone (não entraram na lista; confira e ponha o telefone):\n` +
+      semTel.slice(0, 10).map(({ ev }) => `• ${linhaCurtaReserva(ev)} · ${extrairNome(ev) || ev.summary}`).join("\n");
+  }
+  await sendMessage(chatId, `🔍 ${doCliente.length} reserva(s) futura(s) de ${extrairNome(doCliente[0].ev) || tel}.${aviso}\n👇 Para o cliente:`, true);
+  await enviarTextoELink(chatId, textoResumoReservas(doCliente, 1), tel);
+}
+
+// revisão diária: reservas dos próximos 30 dias sem telefone (a lista do cliente sairia incompleta)
+async function listarSemTelefone30(destino, avisarSeVazio = false) {
+  const todos = await eventosFuturosUnidades(30);
+  const semTel = todos.filter(({ ev }) => {
+    const alvo = normalizar((ev.summary || "") + " " + (ev.description || ""));
+    if (/\bzm\b/.test(alvo) && !/\bzm2\b/.test(alvo)) return false;
+    return !telefoneDoEvento(ev);
+  });
+  if (!semTel.length) {
+    if (avisarSeVazio) await sendMessage(destino, "✅ Todas as reservas dos próximos 30 dias têm telefone.", true);
+    return;
+  }
+  const linhas = semTel.slice(0, 40).map(({ ev, calId }) =>
+    `• ${linhaCurtaReserva(ev)} · ${calId === CALENDAR_IDS[0] ? "Aclim." : "BV"} · ${extrairNome(ev) || "(sem nome)"}`);
+  if (semTel.length > 40) linhas.push(`... e mais ${semTel.length - 40}`);
+  await sendMessage(destino, `📵 ${semTel.length} reserva(s) dos próximos 30 dias SEM telefone na descrição (no !cliente e na lista do cliente elas não aparecem):\n${linhas.join("\n")}`, true);
+}
+
 function contarAvisos(ev) {
   const desc = ev.description || "";
   const matches = desc.match(/\[cobrado \d+x/gi);
@@ -2033,6 +2177,18 @@ app.post("/webhook", async (req, res) => {
       return;
     }
 
+    if (/^!cliente\b/i.test(textoMensagem) && podeAgendar(chatId)) {
+      try { await comandoCliente(chatId, textoMensagem.replace(/^!cliente\s*/i, "")); }
+      catch (e) { await sendMessage(chatId, `Erro no !cliente: ${e.message}`, true); }
+      return;
+    }
+
+    if (textoMensagem === '!semtelefone30' && podeAgendar(chatId)) {
+      try { await listarSemTelefone30(chatId, true); }
+      catch (e) { await sendMessage(chatId, `Erro no !semtelefone30: ${e.message}`, true); }
+      return;
+    }
+
     if (textoMensagem === '!suspeitas' && String(chatId) === String(ADMIN_CHAT_ID)) {
       await listaSuspeitas(chatId);
       return;
@@ -2241,6 +2397,8 @@ app.post("/webhook", async (req, res) => {
           "!revisar — pergunta o telefone de cada cliente sem número, um por um, e grava na hora\n" +
           "!zm [nome] — marca o cliente como NÃO cobrar (ex.: !zm new star)\n" +
           "!buscar [nome] — busca reservas de um cliente\n" +
+          "!cliente [telefone ou nome] — lista curta das reservas futuras do cliente (✅ paga / pré), pronta para mandar\n" +
+          "!semtelefone30 — reservas dos próximos 30 dias sem telefone (somem da lista do cliente)\n" +
           "!testarnumero [telefone] — mostra a mensagem + link pronto para um número específico\n" +
           "!confirmarpagamento [telefone] [valor] — marca reservas como pagas (para de cobrar)\n" +
           "!resetaravisos — mostra quantas reservas seriam resetadas (!resetaravisos confirmar executa)\n" +
@@ -2794,7 +2952,7 @@ async function tratarBotaoPedido(cq) {
     p.reservado = { titulo };
     await responder("Reserva criada ✓");
     await sendMessage(chatId, `🧾 Reserva paga na agenda: ${titulo} · ${p.nome} · antecipado ${antecipado} pago\n👇 Confirmação para o cliente:`, true);
-    await enviarTextoELink(chatId, montarTextoConfirmacao(p), telefoneInternacional(p.telefone));
+    await enviarTextoELink(chatId, await comMinhasReservas(montarTextoConfirmacao(p), p.telefone), telefoneInternacional(p.telefone));
     await atualizarBotoesPedido(id, p);
   } catch (e) {
     console.error("Erro no botão do pedido:", e.message);
@@ -3084,7 +3242,8 @@ async function criarAgendamentos(chave, conv) {
   if (criadas.length) {
     await esperar(1500);
     const d = { nome: c.nome, naoCobrar: c.tipo === "zm" };
-    await enviarTextoELink(conv.chatId, montarMensagemParaClienteMulti(d, criadas, c.tipo === "pago" ? c.pago : null), c.telefone);
+    const textoCliente = montarMensagemParaClienteMulti(d, criadas, c.tipo === "pago" ? c.pago : null);
+    await enviarTextoELink(conv.chatId, c.telefone ? await comMinhasReservas(textoCliente, c.telefone) : textoCliente, c.telefone);
   }
 }
 
@@ -3736,6 +3895,12 @@ cron.schedule('0 8 * * *', async () => {
 }, { timezone: "America/Sao_Paulo" });
 
 // 9h — confirmação de presença (48h) para quem já pagou
+// revisão diária dos telefones (a lista "Seus horários" depende do telefone na descrição)
+cron.schedule('5 19 * * *', async () => {
+  try { await listarSemTelefone30(ADMIN_CHAT_ID); }
+  catch (e) { console.error("Erro na revisão de telefones:", e.message); }
+}, { timezone: "America/Sao_Paulo" });
+
 cron.schedule('0 9 * * *', async () => {
   console.log("⏰ Rodando a confirmação de presença das 9h...");
   try {
