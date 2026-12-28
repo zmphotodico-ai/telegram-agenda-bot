@@ -1,3 +1,4 @@
+import { consultarAlertas } from "./alertas-agenda.js";
 import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
@@ -1074,6 +1075,16 @@ function estudiosConflitantes(estudio) {
   if (estudio === "B") return ["B", "AB"];
   if (estudio === "AB") return ["A", "B", "AB"];
   return [estudio];
+}
+
+// Alerta interno, independente das regras de ocupação existentes.
+async function avisosInteresse(pedido) {
+  try {
+    return await consultarAlertas(calendar, CALENDAR_IDS, pedido, {extrairNome, extrairTelefone, extrairEstudio, estudiosConflitantes});
+  } catch (e) {
+    console.error("Erro ao consultar alertas da agenda:", e.message);
+    return ["⚠️ Não consegui conferir alertas de extensão e duplicidade. Confira manualmente."];
+  }
 }
 
 async function horarioOcupado(calId, estudio, inicio, fim) {
@@ -2710,7 +2721,7 @@ function montarAvisoPedido(p) {
     p.querReservar ? "🔖 Quer reservar" : "❔ Só consultando",
   ];
   if (v) linhas.push(`💰 R$ ${v.porHora}/h × ${formatarDuracao(p.duracaoMin)} = ${reais(v.total)} · antecipado ${reais(v.antecipado)} · restante no dia ${reais(v.restante)}`);
-  linhas.push(linhaDaRegra(p.regraInicial));
+  linhas.push(linhaDaRegra(p.regraInicial), ...(p.alertas || []));
   return linhas.join("\n");
 }
 
@@ -2854,6 +2865,7 @@ app.post("/pedido", async (req, res) => {
       fimData: new Date(`${pedido.data}T${pedido.fim}:00-03:00`),
     });
     p.regraInicial = await conferirPedido(p);
+    p.alertas = await avisosInteresse({ ...p, inicio: p.ini, fim: p.fimData });
     const r = await telegram("sendMessage", {
       chat_id: p.chatId,
       text: montarAvisoPedido(p),
@@ -2908,6 +2920,10 @@ async function tratarBotaoPedido(cq) {
 
     // confere de novo a agenda antes de qualquer coisa (o pré do próprio pedido não conta)
     const regra = await conferirPedido(p);
+    if (acao !== "env") {
+      const alertas = await avisosInteresse({ ...p, inicio: p.ini, fim: p.fimData, ignorarId: p.segurado?.eventoId });
+      if (alertas.length) await sendMessage(chatId, alertas.join("\n"), true);
+    }
     if (regra.status !== "ok") {
       await responder("Não dá: veja o aviso no chat.", false);
       await sendMessage(chatId, `${linhaDaRegra(regra)}\n${resumo}\nNada foi ${acao === "env" ? "enviado" : "criado"}.`, true);
@@ -3223,6 +3239,8 @@ async function criarAgendamentos(chave, conv) {
       await sendMessage(conv.chatId, `❌ ${dm}: não criei. Não consegui conferir a agenda agora (${e.message}). Tente de novo em instantes.`, true);
       continue;
     }
+    const alertas = await avisosInteresse({ ...r, ...c });
+    if (alertas.length) await sendMessage(conv.chatId, alertas.join("\n"), true);
     if (regra.status === "recusa") {
       await sendMessage(conv.chatId, `❌ ${dm}: não criei. ${motivoDaRecusa(regra, r)}`, true);
       continue;
@@ -3372,6 +3390,8 @@ async function alterarAgendamento(chatId, userId, texto, rid) {
     } catch (e) {
       return responder(`❌ Não consegui conferir a agenda agora (${e.message}). Nada foi alterado.`);
     }
+    const alertas = await avisosInteresse({ ...r, ...c, ignorarId: r.calId === a.calId ? a.eventoId : null });
+    if (alertas.length) await sendMessage(chatId, alertas.join("\n"), true);
     if (regra.status === "recusa") return responder(`❌ Não alterei. ${motivoDaRecusa(regra, r)}`);
 
     const { titulo, descricao, eventBody } = montarEvento(dadosDoEventoBot(r, c));
