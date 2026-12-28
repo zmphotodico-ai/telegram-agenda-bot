@@ -7,6 +7,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { google } from "googleapis";
 import cron from "node-cron";
+import { encontrarExtensoesManuais } from "./alertas-agenda.js";
 
 const TZ = "America/Sao_Paulo";
 const SHEET_ID = process.env.REGISTRO_SHEET_ID || "1Kq6KSbsVDlBOVBM7C7YROo9zHb-tXQfD5vytzVOqO_k";
@@ -210,7 +211,44 @@ async function carregarSnapshot() {
 }
 
 let ultimaVolta = null;
+const alertasExtensaoEnviados = new Set();
+const mudancasExtensaoPendentes = new Set();
+let vigiaEmCurso = false;
+
+async function avisarExtensoesManuais() {
+  if (!adminChat || !enviar || !mudancasExtensaoPendentes.size) return;
+  const alterados = new Set(mudancasExtensaoPendentes);
+  mudancasExtensaoPendentes.clear();
+  const eventos = [...snapshot].filter(([k, r]) => calIds.slice(0,2).includes(calDe(k)) && ehReserva(r)).map(([k,r]) => ({...comoEv(r),calId:calDe(k)}));
+  const ext = {
+    extrairNome: ev => nomeCliente(ev.description),
+    extrairTelefone: desc => (desc || "").match(TEL_RE)?.[0],
+    extrairEstudio: ev => estudio(ev.summary),
+    estudiosConflitantes: est => [...ESTUDIOS_ACL,...ESTUDIOS_BV].filter(e => conflitam(est,e)),
+  };
+  try {
+    for (const a of encontrarExtensoesManuais(eventos, alterados, ext)) {
+      if (alertasExtensaoEnviados.has(a.chave)) continue;
+      if (await enviar(adminChat, a.msg + "\nUnidade: " + (nomes[a.calId] || ""), true)) alertasExtensaoEnviados.add(a.chave);
+      else for (const id of a.ids) mudancasExtensaoPendentes.add(id);
+    }
+    // Limita a memória a conflitos futuros, sem repetir o mesmo alerta em cada ronda.
+    for (const chave of alertasExtensaoEnviados) {
+      if (JSON.parse(chave)[3] < Date.now()) alertasExtensaoEnviados.delete(chave);
+    }
+  } catch (e) {
+    for (const id of alterados) mudancasExtensaoPendentes.add(id);
+    console.error("Registro (extensões manuais):", e.message);
+  }
+}
+
 async function vigiar() {
+  if (vigiaEmCurso) return;
+  vigiaEmCurso = true;
+  try { await vigiarUmaVolta(); } finally { vigiaEmCurso = false; }
+}
+
+async function vigiarUmaVolta() {
   const agora = new Date();
   const desde = new Date((ultimaVolta || agora).getTime() - 60 * 1000); // 1 min de folga
   ultimaVolta = agora;
@@ -222,11 +260,11 @@ async function vigiar() {
     for (const ev of itens) {
       const k = `${calId}|${ev.id}`;
       const t = tocados.get(k);
-      if (t && Date.now() - t < JANELA_BOT_MS) { // foi o robô: já registrado
-        if (ev.status === "cancelled") snapshot.delete(k); else snapshot.set(k, resumo(ev));
-        continue;
-      }
       const a = snapshot.get(k);
+      if (t && Date.now() - t < JANELA_BOT_MS) {
+        // Só ignora o eco da edição do robô. Uma edição manual posterior pode ter mudado os dados.
+        if (ev.status === "cancelled" ? !a : a && !oQueMudou(a, resumo(ev)).length) continue;
+      }
       if (ev.status === "cancelled") {
         if (a) { registrar({ quem: "direto no Google Agenda", acao: "apagou", calId, antes: a }); snapshot.delete(k); }
         continue;
@@ -246,9 +284,11 @@ async function vigiar() {
         if (m.length && calId === calIds[2] && new Date(d.fim || d.ini).getTime() > Date.now()) agendarConferencia(calId, d.id, "cancelados");
       }
       snapshot.set(k, d);
+      if (calIds.slice(0,2).includes(calId) && (!a || oQueMudou(a,d).length)) mudancasExtensaoPendentes.add(k);
       aposMudanca(calId, a, d);
     }
   }
+  await avisarExtensoesManuais();
   for (const [k, t] of tocados) if (Date.now() - t > JANELA_BOT_MS * 2) tocados.delete(k);
   await esvaziarFila();
   await conferirPendentes().catch((e) => console.error("Registro (suspeitas):", e.message));
