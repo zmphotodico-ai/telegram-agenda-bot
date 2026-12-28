@@ -68,3 +68,33 @@ export async function consultarAlertas(calendar, ids, pedido, extratores) {
   }
   return detectarAlertas(pedido,eventos,extratores);
 }
+
+// O vigia já carrega os eventos das duas agendas. Não faz novas chamadas nem altera a agenda.
+// Uma chave identifica o par de eventos e a janela: não depende de anotações de pagamento.
+export function encontrarExtensoesManuais(eventos, alterados, extratores, agora = new Date()) {
+  const {extrairNome, extrairTelefone, extrairEstudio, estudiosConflitantes} = extratores;
+  const grupos = new Map();
+  for (const ev of eventos) {
+    if (ev.status === "cancelled" || /BLOQ|FECHAD|MANUTEN/i.test(ev.summary || "") || !ev.start?.dateTime || !ev.end?.dateTime) continue;
+    const ini = new Date(ev.start.dateTime), fim = new Date(ev.end.dateTime), est = extrairEstudio(ev);
+    if (!Number.isFinite(+ini) || !Number.isFinite(+fim) || fim <= agora || !est || est === "?") continue;
+    const n = extrairNome(ev), t = telefone(extrairTelefone(ev.description));
+    const data = dia(ini), k = JSON.stringify([ev.calId,data]);
+    const v = {ev, ini, fim, est, n, t, data, id: `${ev.calId}|${ev.id}`, extensoes: extensoes(ev)};
+    if (!grupos.has(k)) grupos.set(k, []);
+    grupos.get(k).push(v);
+  }
+  const alertas = [];
+  for (const lista of grupos.values()) for (const a of lista) {
+    for (const e of a.extensoes) for (const b of lista) {
+      if (a.id === b.id || !(alterados.has(a.id) || alterados.has(b.id))) continue;
+      if (!estudiosConflitantes(a.est).includes(b.est) || !overlap(e.inicio,e.fim,b.ini,b.fim)) continue;
+      const an = normalizar(a.n), bn = normalizar(b.n);
+      if (a.t && b.t ? a.t === b.t : an.length >= 4 && an === bn && an !== "(sem nome na descrição)") continue;
+      const chave = JSON.stringify([a.id,b.id,+e.inicio,+e.fim,+b.ini,+b.fim]);
+      const msg = `🔔 Interesse em extensão · ${a.data.split("-").reverse().join("/")}\nCliente anterior: ${a.n || "Sem nome"} · Estúdio ${a.est} · ${hora(a.ini)}–${hora(a.fim)} · pretende até ${hora(e.fim)}${a.t ? " · tel. "+a.t : ""}\nReserva na agenda: ${b.n || "Sem nome"} · Estúdio ${b.est} · ${hora(b.ini)}–${hora(b.fim)}\nA reserva já consta na agenda; nenhuma alteração foi feita.`;
+      alertas.push({chave,msg,calId:a.ev.calId,ids:[a.id,b.id]});
+    }
+  }
+  return alertas;
+}
