@@ -32,3 +32,29 @@ test("consulta o dia inteiro, paginação e outra unidade (sem chamadas reais)",
  assert.equal(calls[0].timeMin,dt("00:00").toISOString());
  assert.equal(calls[1].pageToken,"next");
 });
+
+import { encontrarExtensoesManuais } from "./alertas-agenda.js";
+const nova = evento("Cliente Novo / 11911112222", {id:"2", start:{dateTime:dt("14:00").toISOString()},end:{dateTime:dt("16:00").toISOString()}});
+const agora = new Date("2027-01-15T00:00:00-03:00");
+test("agendamento manual e anotação manual posterior identificam o mesmo conflito",()=>{
+ const a = encontrarExtensoesManuais([anterior,nova],new Set(["bv|2"]),ext,agora);
+ const b = encontrarExtensoesManuais([anterior,nova],new Set(["bv|1"]),ext,agora);
+ assert.equal(a.length,1);
+ assert.equal(a[0].chave,b[0].chave);
+ assert.match(a[0].msg,/16\/01\/2027/);
+ assert.match(a[0].msg,/Cliente Novo/);
+ assert.match(a[0].msg,/Cliente Antigo/);
+ assert.deepEqual(encontrarExtensoesManuais([anterior,nova],new Set(["bv|3"]),ext,agora),[]);
+});
+test("ignora evento passado, cancelado, outro estúdio ou intervalo sem interseção",()=>{
+ for (const n of [{...nova,status:"cancelled"},{...nova,summary:"2"},{...nova,calId:"ac"},{...nova,start:{dateTime:dt("17:00").toISOString()},end:{dateTime:dt("19:00").toISOString()}},{...nova,description:"Cliente Antigo / 11999998888"}]) {
+   assert.deepEqual(encontrarExtensoesManuais([anterior,n],new Set([n.calId+"|2"]),ext,agora),[]);
+ }
+ assert.deepEqual(encontrarExtensoesManuais([anterior,nova],new Set(["bv|2"]),ext,new Date("2027-01-17T00:00:00-03:00")),[]);
+});
+test("mesma alteração de descrição irrelevante não muda chave; conflito remarcado gera chave distinta",()=>{
+ const a = encontrarExtensoesManuais([anterior,nova],new Set(["bv|2"]),ext,agora)[0];
+ const b = encontrarExtensoesManuais([anterior,{...nova,description:nova.description+"\npago R$80"}],new Set(["bv|2"]),ext,agora)[0];
+ const c = encontrarExtensoesManuais([anterior,{...nova,end:{dateTime:dt("15:00").toISOString()}}],new Set(["bv|2"]),ext,agora)[0];
+ assert.equal(a.chave,b.chave); assert.notEqual(a.chave,c.chave);
+});
